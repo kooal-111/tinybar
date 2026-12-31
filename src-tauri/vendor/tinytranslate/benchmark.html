@@ -1,0 +1,733 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TinyTranslate · Translation benchmarks</title>
+<style>
+/* Table, metric switch and theme adapted from tinyasr/benchmark.html (GPL-3.0). */
+
+:root {
+  --bg: #f4f6fa;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --ink: #0f172a;
+  --ink-2: #334155;
+  --muted: #64748b;
+  --line: #e2e8f0;
+  --line-strong: #cbd5e1;
+  --head: #f1f5f9;
+  --head2: #f8fafc;
+  --shadow: 0 1px 3px rgba(15,23,42,.06), 0 8px 24px rgba(15,23,42,.04);
+  --accent-ondevice: #0ea5e9;
+  --accent-oss: #8b5cf6;
+  --accent-prop: #f59e0b;
+  --pill-bg: #eef2f7;
+  --pill-active-bg: #0f172a;
+  --pill-active-fg: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0b0f14;
+    --surface: #111720;
+    --surface-alt: #151d28;
+    --ink: #e8eef6;
+    --ink-2: #cbd5e1;
+    --muted: #8494a7;
+    --line: #1f2937;
+    --line-strong: #334155;
+    --head: #151d28;
+    --head2: #121923;
+    --shadow: 0 1px 3px rgba(0,0,0,.35), 0 12px 32px rgba(0,0,0,.28);
+    --pill-bg: #1a2330;
+    --pill-active-bg: #e8eef6;
+    --pill-active-fg: #0b0f14;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0b0f14;
+  --surface: #111720;
+  --surface-alt: #151d28;
+  --ink: #e8eef6;
+  --ink-2: #cbd5e1;
+  --muted: #8494a7;
+  --line: #1f2937;
+  --line-strong: #334155;
+  --head: #151d28;
+  --head2: #121923;
+  --shadow: 0 1px 3px rgba(0,0,0,.35), 0 12px 32px rgba(0,0,0,.28);
+  --pill-bg: #1a2330;
+  --pill-active-bg: #e8eef6;
+  --pill-active-fg: #0b0f14;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 16px;
+  background: var(--bg);
+  color: var(--ink);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+main { width: fit-content; min-width: min(980px, 100%); max-width: 100%; margin: 0 auto; }
+
+/* Table */
+.table-wrap {
+  overflow: auto; width: fit-content; max-width: 100%; max-height: calc(100vh - 32px);
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 12px; box-shadow: var(--shadow);
+}
+table { border-collapse: separate; border-spacing: 0; width: auto; font-size: 12px; }
+thead { position: sticky; top: 0; z-index: 5; }
+thead th {
+  background: var(--head); color: var(--ink);
+  font-weight: 650; border-bottom: 1px solid var(--line-strong); white-space: nowrap;
+}
+thead tr:first-child th {
+  height: 32px; padding: 0 8px; font-size: 10.5px; text-transform: uppercase;
+  letter-spacing: 0.06em; text-align: center; color: var(--ink-2);
+}
+th.grp-ondevice { border-top: 3px solid var(--accent-ondevice); }
+th.grp-oss { border-top: 3px solid var(--accent-oss); }
+th.grp-prop { border-top: 3px solid var(--accent-prop); }
+
+thead tr:nth-child(2) {
+  background: var(--head2);
+}
+thead tr:nth-child(2) th {
+  background: transparent; font-size: 11px; font-weight: 600;
+  vertical-align: bottom; padding: 0; width: 48px; min-width: 48px; max-width: 52px;
+  height: 102px; border-top: none; border-left: none !important; border-right: none !important;
+  position: relative; overflow: visible;
+}
+.rot {
+  position: absolute;
+  bottom: 8px;
+  left: 18px;
+  transform: rotate(-38deg);
+  transform-origin: bottom left;
+  white-space: nowrap;
+  line-height: 1.15;
+  text-align: left;
+  color: var(--ink);
+  z-index: 2;
+  pointer-events: none;
+}
+.rot a.mlink {
+  color: inherit;
+  text-decoration: none;
+  pointer-events: auto;
+}
+.rot a.mlink:hover {
+  text-decoration: underline;
+  color: var(--accent-ondevice);
+}
+th.corner-head {
+  position: sticky; left: 0; z-index: 8; width: 280px; min-width: 280px; max-width: 280px;
+  background: var(--head);
+  border-right: 1.5px solid var(--line-strong);
+  border-top: 3px solid transparent;
+  box-shadow: 2px 0 6px -2px rgba(15,23,42,.10);
+}
+
+td { padding: 5px 5px; border-bottom: 1px solid var(--line); white-space: nowrap; transition: filter .1s ease; }
+tr.data-row:hover td.num:not(.empty) { filter: brightness(0.95); }
+tr.data-row:hover td.bench-cell { background: var(--surface-alt); }
+
+td.lang-cell {
+  position: sticky; left: 0; z-index: 3; background: var(--surface);
+  text-align: left; vertical-align: top; border-right: 1px solid var(--line); padding: 6px 10px;
+}
+td.lang-cell:not([colspan]) {
+  width: 148px; min-width: 148px; max-width: 148px;
+  overflow: hidden; text-overflow: ellipsis;
+}
+td.lang-cell[colspan="2"] {
+  border-right: 1.5px solid var(--line-strong);
+  box-shadow: 2px 0 6px -2px rgba(15,23,42,.10);
+}
+.lang-name { font-weight: 650; color: var(--ink); font-size: 12.5px; display: flex; align-items: center; gap: 5px; }
+.lang-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--muted); }
+
+td.bench-cell {
+  position: sticky; left: 148px; z-index: 3; background: var(--surface);
+  width: 132px; min-width: 132px; max-width: 132px;
+  font-size: 11.5px; text-align: left; border-right: 1.5px solid var(--line-strong); padding: 5px 10px;
+  box-shadow: 2px 0 6px -2px rgba(15,23,42,.10);
+}
+.btag {
+  display: inline-block; padding: 1px 6px; border-radius: 5px; font-weight: 500; font-size: 11px;
+  text-decoration: none;
+}
+a.btag:hover { text-decoration: underline; filter: brightness(0.92); }
+.btag-fleurs { background: rgba(14,165,233,.10); color: #0369a1; }
+.btag-cv { background: rgba(139,92,246,.10); color: #6d28d9; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .btag-fleurs { color: #7dd3fc; }
+  :root:not([data-theme="light"]) .btag-cv { color: #c4b5fd; }
+}
+:root[data-theme="dark"] .btag-fleurs { color: #7dd3fc; }
+:root[data-theme="dark"] .btag-cv { color: #c4b5fd; }
+
+td.lang-end { border-bottom: 1.5px solid var(--line-strong); }
+
+td.num {
+  text-align: right;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 500;
+  width: 48px; min-width: 48px;
+  background: var(--bg-l); color: var(--fg-l);
+  border-right: 1px solid rgba(128,128,128,.08);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) td.num { background: var(--bg-d); color: var(--fg-d); }
+}
+:root[data-theme="dark"] td.num { background: var(--bg-d); color: var(--fg-d); }
+
+td.num.empty {
+  background: transparent !important; color: var(--muted) !important;
+  text-align: center; opacity: 0.45; font-weight: 400;
+}
+td.num.unsup {
+  background: transparent !important;
+}
+td.num.best {
+  font-weight: 800;
+  box-shadow: inset 0 0 0 1.5px currentColor;
+}
+.group-sep { border-left: 2px solid var(--line-strong) !important; }
+
+.cer-badge {
+  display: inline-block; padding: 0 4px; border-radius: 4px;
+  font-size: 9.5px; font-weight: 700; letter-spacing: 0.03em;
+  color: var(--muted); border: 1px solid var(--line-strong); background: var(--surface-alt);
+}
+
+tr.meta-row-tr td {
+  font-size: 11px; color: var(--muted); background: var(--surface-alt);
+  border-bottom: 1px solid var(--line); padding: 4px 6px;
+}
+tr.speed-end td { border-bottom: 1.5px solid var(--line-strong); }
+tr.meta-row-tr td.lang-cell { font-weight: 600; color: var(--ink-2); }
+td.meta-cell {
+  text-align: center; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px; white-space: nowrap;
+}
+tr.meta-row-tr td.meta-hi {
+  color: #ffffff; font-weight: 800; background: #0f172a;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) tr.meta-row-tr td.meta-hi { color: #ffffff; background: var(--surface-alt); }
+}
+:root[data-theme="dark"] tr.meta-row-tr td.meta-hi { color: #ffffff; background: var(--surface-alt); }
+tr.summary-row td {
+  font-weight: 700; border-bottom: 2px solid var(--line-strong); padding-top: 7px; padding-bottom: 7px;
+  background: var(--head2);
+}
+tr.summary-row td.num:not(.empty) { background: var(--bg-l); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) tr.summary-row td.num:not(.empty) { background: var(--bg-d); }
+}
+:root[data-theme="dark"] tr.summary-row td.num:not(.empty) { background: var(--bg-d); }
+.sub { font-size: 9.5px; opacity: 0.72; font-weight: 500; line-height: 1.1; margin-top: 1px; }
+
+/* Legend & Footnote */
+.footer {
+  margin-top: 16px; display: flex; flex-direction: column; gap: 10px;
+}
+.legend {
+  display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); flex-wrap: wrap;
+}
+.grad {
+  width: 150px; height: 10px; border-radius: 999px;
+  background: linear-gradient(to right, hsl(148,58%,76%), hsl(52,76%,80%), hsl(4,72%,76%));
+  border: 1px solid var(--line-strong);
+}
+.footnote {
+  color: var(--muted); font-size: 12px; margin: 0; line-height: 1.6; max-width: 960px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px;
+}
+.footnote code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+  background: var(--surface-alt); padding: 1px 4px; border-radius: 4px; border: 1px solid var(--line);
+}
+
+/* Top header bar: title + blurb on left, compact WER/CER toggle on right */
+.metric-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 10px;
+}
+.hero-head {
+  min-width: 0;
+}
+.hero-head h1 {
+  margin: 0 0 2px 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  line-height: 1.2;
+}
+.hero-head p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.metric-toggle {
+  display: inline-flex;
+  flex-shrink: 0;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  padding: 3px;
+  gap: 3px;
+  box-shadow: var(--shadow);
+}
+.metric-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font: 650 12.5px/1 -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  letter-spacing: 0.04em;
+  padding: 7px 16px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.metric-btn:hover {
+  color: var(--ink);
+  background: var(--pill-bg);
+}
+.metric-btn.active {
+  background: var(--pill-active-bg);
+  color: var(--pill-active-fg);
+}
+.table-wrap {
+  max-height: calc(100vh - 88px) !important;
+}
+
+main{width:min(100%,980px);padding-top:14px}
+.table-wrap,#scores{width:100%}
+#scores thead tr:nth-child(2) th{width:auto;min-width:72px;max-width:none}
+#scores td.num{width:auto;min-width:72px}
+#scores .lang-cell{vertical-align:middle}
+#scores td button{border:0;font:inherit;background:none;padding:0;display:block;cursor:pointer;width:100%;text-align:inherit;color:inherit}
+#scores td button:is(:hover,:focus-visible){text-decoration:underline}
+#scores .sub{display:block}
+#scores .avg-row small{font-weight:400;color:var(--muted)}
+#scores .meta-hi{text-align:center}
+#scores .meta-row-tr td{font-size:10.5px}
+#scores .num:not(.empty){padding:0}
+#scores .num button{padding:6px}
+#scores .num.avg{padding:8px 6px}
+#scores .num:has(button:focus-visible){outline:2px solid var(--accent-ondevice);outline-offset:-2px}
+#scores .num.best{box-shadow:inset 0 0 0 1.5px currentColor}
+#scores .num .sub{font-family:system-ui,sans-serif}
+a{color:var(--accent-ondevice);text-decoration:none}
+#description,#pair{font-size:12px;color:var(--muted);margin:6px 0}
+#explore{margin:15px 0}
+#explore h2{font-size:16px;letter-spacing:-.02em;margin:0}
+.toolbar{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:6px;margin:10px 0}
+label{font-size:12px;color:var(--muted)}
+select,#expand{font:inherit;font-size:12px;border:1px solid var(--line-strong);color:var(--ink-2);border-radius:7px;padding:5px 7px;background:var(--surface);cursor:pointer}
+#grid{max-height:520px;overflow:auto;border-radius:10px;background:var(--surface);box-shadow:var(--shadow)}
+#grid table{width:100%;font-variant-numeric:tabular-nums}
+#grid td,#grid th,#preview td,#preview th{font-size:11px;white-space:nowrap;text-align:center;border-right:1px solid var(--line);padding:5px}
+#grid td{min-width:53px}
+#grid tr>th:first-child{position:sticky;left:0;background:var(--head);z-index:1}
+#grid td[data-p]:is(:hover,:focus){outline:2px solid var(--accent-ondevice);outline-offset:-2px;cursor:crosshair}
+.blank{color:var(--muted);opacity:.58}
+#pair{font-weight:600;color:var(--ink-2)}
+:root{--paper:var(--surface);--tint:var(--head);--blue:var(--accent-ondevice);--bad:#d95b39;--good:#10b981}
+@media(max-width:760px){
+ body{padding:10px}
+ .metric-bar{flex-wrap:wrap;gap:9px}
+ .metric-btn{font-size:11.5px;padding:7px 10px}
+ #scores th.corner-head{width:126px;min-width:126px}
+ #scores td.lang-cell:not([colspan]){width:126px;min-width:126px;padding:5px}
+ #scores td.bench-cell{position:static;min-width:100px}
+ #scores .lang-name{font-size:11px}
+ #scores .lang-cell[colspan]{max-width:126px;white-space:normal}
+ .options label{width:48%}
+ .options select{display:block;width:100%}
+}
+#preview{position:fixed;z-index:10;width:max-content;max-width:96vw;background:var(--paper);box-shadow:0 10px 44px #101d3d40;border-radius:12px;padding:10px 14px;border:1px solid var(--line);font-size:12px;overflow:hidden}
+#preview table{font-size:10px;margin-top:6px}
+#preview td,#preview th{padding:1px 4px;text-align:center;line-height:1.35}
+#preview small{color:var(--muted);display:block;margin-top:5px}
+@media(max-width:680px){#preview{display:none}}
+
+#preview table thead tr:first-child th{height:auto;padding:1px 4px;font-size:10px}
+#preview td.num{width:auto;min-width:0}
+#scores .mobile{display:none}
+#scores td.lang-cell[rowspan]{vertical-align:top}
+@media(max-width:760px){
+ #scores .desktop{display:none}
+ #scores .mobile{display:table-cell}
+ #scores td.lang-cell[colspan]{width:122px;min-width:122px;max-width:122px;padding:5px 6px}
+ #scores td.bench-cell.desktop{display:none}
+ #scores .avg-row small{display:block}
+ #scores .btag{font-size:10px}
+}
+
+#explore{background:var(--bg);color:var(--ink);width:min(96vw,1440px);max-height:94dvh;border:1px solid var(--line-strong);border-radius:14px;box-shadow:var(--shadow);padding:12px 18px;margin:auto}
+#explore[open]{display:flex;flex-direction:column}
+#explore::backdrop{background:#0a132b70}
+body:has(dialog[open]){overflow:hidden}
+#explore #grid{max-height:65dvh;min-height:0}
+#explore:has(#grid:empty){width:min(94vw,620px)}
+#breakdown dl{display:grid;grid-template-columns:1fr auto;gap:8px;padding:12px;background:var(--surface);border-radius:8px;font-size:13px}
+#breakdown dd{font-variant-numeric:tabular-nums;font-weight:600}
+#scores .corner-head{white-space:normal}
+.corner-head label{font-size:10.5px}
+.corner-head select{margin:6px 0;font-size:11px;max-width:100%}
+@media(max-width:760px){#explore{padding:6px 10px}.corner-head select{padding:4px 2px}}
+
+
+</style>
+</head>
+<body>
+<main>
+<div class="metric-bar">
+  <div class="hero-head">
+    <h1>tinytranslate Multilingual Translation Benchmark</h1>
+    <p>On-device translation across 82 languages (~45 MiB per pair, beam=4) compared with on-device and open-weight models. Hover to preview a score. Click for details and comparisons. <a href="web/">Web demo ↗</a></p>
+  </div>
+  <div id="metrics" class="metric-toggle" role="group" aria-label="Metric selector">
+    <button class="metric-btn active" data-key="mx">MetricX ↓</button>
+    <button class="metric-btn" data-key="comet">COMET ↑</button>
+    <button class="metric-btn" data-key="judge">Gemma 4 judge ↑</button>
+  </div>
+</div>
+<div class="table-wrap"><table id="scores"></table></div>
+</main>
+<dialog id="explore" aria-labelledby="panelTitle">
+<div class="toolbar"><h2 id="panelTitle">Language pairs</h2><button id="expand" autofocus>Close ×</button></div>
+<div class="toolbar options">
+<label>Dataset <select id="dataset"><option value="flores">FLORES-200</option><option value="shared">Shared FLORES</option><option value="out">FLORES · From English</option><option value="into">FLORES · Into English</option><option value="direct">FLORES · Non-English</option><option value="wmt">WMT24++</option><option value="size">One-way download</option></select></label>
+<label>Model <select id="model"></select></label>
+<label>View <select id="view"><option value="score">Scores</option><option value="delta">TinyTranslate − selected model</option></select></label>
+<label>Languages <select id="scope"><option value="used">Measured</option><option value="core">Core 12</option><option value="all">All 82</option></select></label>
+</div>
+<div id="description"></div>
+<div id="pair" aria-live="polite"></div>
+<div class="scroll" id="grid" tabindex="0" aria-label="Direction scores"></div>
+<div id="breakdown"></div>
+</dialog>
+<script>
+const report = {"langs":{"en":"English","ru":"Русский (Russian)","zh":"中文 (Chinese)","uk":"Українська (Ukrainian)","uz":"Oʼzbekcha (Uzbek)","es":"Español (Spanish)","ar":"العربية (Arabic)","fa":"فارسی (Persian)","tr":"Türkçe (Turkish)","de":"Deutsch (German)","fr":"Français (French)","vi":"Tiếng Việt (Vietnamese)","id":"Bahasa Indonesia","ko":"한국어 (Korean)","pt":"Português (Portuguese)","it":"Italiano (Italian)","pl":"Polski (Polish)","he":"עברית (Hebrew)","ja":"日本語 (Japanese)","sr":"Српски (Serbian)","my":"မြန်မာ (Burmese)","ro":"Română (Romanian)","nl":"Nederlands (Dutch)","cs":"Čeština (Czech)","th":"ไทย (Thai)","el":"Ελληνικά (Greek)","sk":"Slovenčina (Slovak)","bg":"Български (Bulgarian)","be":"Беларуская (Belarusian)","hu":"Magyar (Hungarian)","bn":"বাংলা (Bengali)","km":"ខ្មែរ (Khmer)","ms":"Bahasa Melayu (Malay)","hi":"हिन्दी (Hindi)","kk":"Қазақша (Kazakh)","hr":"Hrvatski (Croatian)","az":"Azərbaycan (Azerbaijani)","tg":"Тоҷикӣ (Tajik)","am":"አማርኛ (Amharic)","no":"Norsk (Norwegian)","sv":"Svenska (Swedish)","fi":"Suomi (Finnish)","da":"Dansk (Danish)","ky":"Кыргызча (Kyrgyz)","hy":"Հայերեն (Armenian)","ca":"Català (Catalan)","bs":"Bosanski (Bosnian)","lt":"Lietuvių (Lithuanian)","ur":"اردو (Urdu)","mt":"Malti (Maltese)","ka":"ქართული (Georgian)","sl":"Slovenščina (Slovenian)","mn":"Монгол (Mongolian)","lv":"Latviešu (Latvian)","mk":"Македонски (Macedonian)","af":"Afrikaans","et":"Eesti (Estonian)","sq":"Shqip (Albanian)","ku":"Kurdî (Kurdish)","mr":"मराठी (Marathi)","ta":"தமிழ் (Tamil)","te":"తెలుగు (Telugu)","ml":"മലയാളം (Malayalam)","si":"සිංහල (Sinhala)","tk":"Türkmençe (Turkmen)","kn":"ಕನ್ನಡ (Kannada)","pa":"ਪੰਜਾਬੀ (Punjabi)","gu":"ગુજરાતી (Gujarati)","or":"ଓଡ଼ିଆ (Odia)","as":"অসমীয়া (Assamese)","lo":"ລາວ (Lao)","is":"Íslenska (Icelandic)","tt":"Татарча (Tatar)","ba":"Башҡортса (Bashkir)","yue":"粵語 (Cantonese)","tl":"Tagalog (Filipino)","gl":"Galego (Galician)","so":"Soomaali (Somali)","cy":"Cymraeg (Welsh)","jv":"Basa Jawa (Javanese)","ps":"پښتو (Pashto)","ne":"नेपाली (Nepali)"},"models":{"tiny":{"label":"TinyTranslate","panels":{"mx_flores":{"cells":{"am-en":[8.07744,200],"en-he":[3.28094,200],"en-hi":[4.27979,200],"en-it":[2.59019,200],"en-ja":[3.04944,200],"en-kk":[4.88724,200],"en-my":[4.78623,200],"en-pl":[4.13993,200],"en-pt":[2.14076,200],"en-sr":[3.61013,200],"en-th":[3.00818,200],"he-en":[5.2212,200],"hi-en":[4.9855,200],"it-en":[3.00809,200],"ja-en":[3.0078,200],"ka-en":[5.83479,200],"pl-en":[3.865,200],"pt-en":[3.01238,200],"sr-en":[4.01553,200],"th-en":[4.44239,200],"az-kk":[6.50891,200],"hi-ur":[5.78581,200],"nl-sv":[4.50562,200],"pl-cs":[6.94684,200],"pt-it":[4.02846,200],"sr-bg":[4.41182,200],"ar-en":[2.82798,200],"ar-fa":[2.53468,200],"ar-ko":[3.29724,200],"ar-zh":[3.47014,200],"de-uk":[3.04886,200],"en-uk":[2.37279,200],"en-uz":[7.75684,200],"ru-uk":[2.18967,200],"ru-uz":[8.23578,200],"tr-uz":[9.42651,200],"uk-de":[2.2492,200],"uk-en":[3.7254,200],"uk-ru":[2.85063,200],"uk-uz":[9.15413,200],"uz-en":[4.20505,200],"uz-ru":[3.74602,200],"uz-tr":[5.64609,200],"uz-uk":[4.50132,200],"de-en":[2.24658,200],"de-fa":[2.29497,200],"de-tr":[3.89623,200],"en-ar":[1.74013,200],"en-de":[0.88149,200],"en-es":[1.7238,200],"en-fa":[1.66065,200],"en-fr":[1.72209,200],"en-id":[1.50143,200],"en-ko":[2.09486,200],"en-ru":[1.90688,200],"en-tr":[2.70204,200],"en-vi":[1.74895,200],"en-zh":[1.95549,200],"es-en":[2.61828,200],"es-fr":[2.37457,200],"es-ko":[2.80694,200],"fa-ar":[2.5356,200],"fa-de":[1.93074,200],"fa-en":[2.74268,200],"fr-en":[2.28061,200],"fr-es":[2.10283,200],"fr-id":[2.29848,200],"id-en":[2.13017,200],"id-fr":[2.5556,200],"ko-ar":[2.9342,200],"ko-en":[2.68485,200],"ko-es":[3.17938,200],"ko-zh":[2.64394,200],"ru-en":[2.53179,200],"ru-zh":[2.51979,200],"tr-de":[1.59279,200],"tr-en":[2.31292,200],"tr-vi":[2.54319,200],"vi-en":[2.29189,200],"vi-tr":[4.23821,200],"vi-zh":[2.72713,200],"zh-ar":[2.1371,200],"zh-en":[1.99938,200],"zh-ko":[1.9541,200],"zh-ru":[2.17081,200],"zh-vi":[2.04372,200]},"value":3.3909998135234036,"n":17200,"local":true},"comet_flores":{"cells":{"am-en":[78.13583,200],"en-he":[84.63281,200],"en-hi":[77.2763,200],"en-it":[86.28731,200],"en-ja":[89.48205,200],"en-kk":[87.90163,200],"en-my":[86.0942,200],"en-pl":[83.93454,200],"en-pt":[88.31301,200],"en-sr":[83.74852,200],"en-th":[87.01644,200],"he-en":[82.08106,200],"hi-en":[84.65683,200],"it-en":[85.91631,200],"ja-en":[85.42383,200],"ka-en":[81.39322,200],"pl-en":[83.90913,200],"pt-en":[87.42248,200],"sr-en":[83.68489,200],"th-en":[82.27699,200],"az-kk":[83.45816,200],"hi-ur":[77.74793,200],"nl-sv":[80.84716,200],"pl-cs":[81.1648,200],"pt-it":[82.85735,200],"sr-bg":[85.08254,200],"ar-en":[86.128,200],"ar-fa":[84.67934,200],"ar-ko":[85.20444,200],"ar-zh":[83.97944,200],"de-uk":[87.33708,200],"en-uk":[88.99388,200],"en-uz":[77.99072,200],"ru-uk":[92.04131,200],"ru-uz":[73.29011,200],"tr-uz":[74.95658,200],"uk-de":[81.89074,200],"uk-en":[84.48903,200],"uk-ru":[90.91426,200],"uk-uz":[72.37793,200],"uz-en":[84.65222,200],"uz-ru":[84.60042,200],"uz-tr":[83.96705,200],"uz-uk":[83.49135,200],"de-en":[88.67953,200],"de-fa":[84.48919,200],"de-tr":[86.85829,200],"en-ar":[87.83456,200],"en-de":[87.80113,200],"en-es":[86.84754,200],"en-fa":[88.19068,200],"en-fr":[88.19282,200],"en-id":[91.99057,200],"en-ko":[89.91577,200],"en-ru":[89.63304,200],"en-tr":[90.38957,200],"en-vi":[89.93706,200],"en-zh":[88.22438,200],"es-en":[86.8369,200],"es-fr":[84.72765,200],"es-ko":[86.03654,200],"fa-ar":[85.6246,200],"fa-de":[82.68048,200],"fa-en":[87.02655,200],"fr-en":[88.48035,200],"fr-es":[85.65871,200],"fr-id":[88.7347,200],"id-en":[88.73925,200],"id-fr":[85.14608,200],"ko-ar":[83.65366,200],"ko-en":[87.23154,200],"ko-es":[83.01108,200],"ko-zh":[86.07833,200],"ru-en":[86.50585,200],"ru-zh":[85.56329,200],"tr-de":[83.86194,200],"tr-en":[88.81382,200],"tr-vi":[87.15558,200],"vi-en":[87.02744,200],"vi-tr":[86.0602,200],"vi-zh":[86.60167,200],"zh-ar":[84.66552,200],"zh-en":[86.40845,200],"zh-ko":[87.86451,200],"zh-ru":[87.66967,200],"zh-vi":[88.26432,200]},"value":85.31211646523586,"n":17200,"local":true},"mx_wmt":{"cells":{"en-ar":[3.53481,200],"en-de":[1.78095,200],"en-es":[2.87565,200],"en-fa":[2.85382,200],"en-fr":[3.2434,200],"en-id":[3.09339,200],"en-ko":[3.18158,200],"en-ru":[3.55857,200],"en-tr":[4.59972,200],"en-vi":[2.73296,200],"en-zh":[2.92841,200]},"value":3.125752022483132,"n":2200,"local":true},"comet_wmt":{"cells":{"en-ar":[82.20966,200],"en-de":[82.65209,200],"en-es":[84.09089,200],"en-fa":[85.89971,200],"en-fr":[82.66721,200],"en-id":[87.74486,200],"en-ko":[88.19903,200],"en-ru":[84.53496,200],"en-tr":[87.49888,200],"en-vi":[86.51064,200],"en-zh":[84.54615,200]},"value":85.14128113139759,"n":2200,"local":true},"judge_flores":{"cells":{"am-en":[50,5],"en-he":[57.6,5],"en-hi":[70,5],"en-it":[88,5],"en-ja":[68.8,5],"en-kk":[69,5],"en-my":[62,5],"en-pl":[51.6,5],"en-pt":[77,5],"en-sr":[56,5],"en-th":[89.6,5],"he-en":[61,5],"hi-en":[67,5],"it-en":[58,5],"ja-en":[84,5],"ka-en":[38,5],"pl-en":[77.8,5],"pt-en":[65,5],"sr-en":[54,5],"th-en":[66,5],"az-kk":[58.4,5],"hi-ur":[50,5],"nl-sv":[50,5],"pl-cs":[33.75,4],"pt-it":[64,5],"sr-bg":[72.5,4],"ar-en":[54,5],"ar-fa":[79.8,5],"ar-ko":[79.6,5],"ar-zh":[99.6,5],"de-uk":[94.4,5],"en-uk":[90.6,5],"en-uz":[77.8,5],"ru-uk":[94,5],"ru-uz":[79.25,4],"tr-uz":[68,5],"uk-de":[70.6,5],"uk-en":[49,5],"uk-ru":[85.8,5],"uk-uz":[75.8,5],"uz-en":[87.8,5],"uz-ru":[65.6,5],"uz-tr":[84.25,4],"uz-uk":[58.8,5],"de-en":[94.6,5],"de-fa":[84.4,5],"de-tr":[89,5],"en-ar":[85,5],"en-de":[87.2,5],"en-es":[95.4,5],"en-fa":[96.6,5],"en-fr":[98,5],"en-id":[87.6,5],"en-ko":[97.2,5],"en-ru":[99.2,5],"en-tr":[93.4,5],"en-vi":[96.6,5],"en-zh":[85.4,5],"es-en":[83,5],"es-fr":[98.4,5],"es-ko":[95,5],"fa-ar":[85,5],"fa-de":[82,5],"fa-en":[90,5],"fr-en":[85,5],"fr-es":[87.6,5],"fr-id":[90,5],"id-en":[100,5],"id-fr":[91.4,5],"ko-ar":[82.6,5],"ko-en":[94,5],"ko-es":[82.2,5],"ko-zh":[83.2,5],"ru-en":[100,5],"ru-zh":[98.6,5],"tr-de":[67.5,4],"tr-en":[80,5],"tr-vi":[87.6,5],"vi-en":[82.6,5],"vi-tr":[91.6,5],"vi-zh":[73.6,5],"zh-ar":[90.6,5],"zh-en":[97,5],"zh-ko":[94.4,5],"zh-ru":[76,5],"zh-vi":[98,5]},"value":79.09176470588235,"n":425,"matched":79.09176470588235,"baseline":{"am-en":[50,5],"en-he":[57.6,5],"en-hi":[70,5],"en-it":[88,5],"en-ja":[68.8,5],"en-kk":[69,5],"en-my":[62,5],"en-pl":[51.6,5],"en-pt":[77,5],"en-sr":[56,5],"en-th":[89.6,5],"he-en":[61,5],"hi-en":[67,5],"it-en":[58,5],"ja-en":[84,5],"ka-en":[38,5],"pl-en":[77.8,5],"pt-en":[65,5],"sr-en":[54,5],"th-en":[66,5],"az-kk":[58.4,5],"hi-ur":[50,5],"nl-sv":[50,5],"pl-cs":[33.75,4],"pt-it":[64,5],"sr-bg":[72.5,4],"ar-en":[54,5],"ar-fa":[79.8,5],"ar-ko":[79.6,5],"ar-zh":[99.6,5],"de-uk":[94.4,5],"en-uk":[90.6,5],"en-uz":[77.8,5],"ru-uk":[94,5],"ru-uz":[79.25,4],"tr-uz":[68,5],"uk-de":[70.6,5],"uk-en":[49,5],"uk-ru":[85.8,5],"uk-uz":[75.8,5],"uz-en":[87.8,5],"uz-ru":[65.6,5],"uz-tr":[84.25,4],"uz-uk":[58.8,5],"de-en":[94.6,5],"de-fa":[84.4,5],"de-tr":[89,5],"en-ar":[85,5],"en-de":[87.2,5],"en-es":[95.4,5],"en-fa":[96.6,5],"en-fr":[98,5],"en-id":[87.6,5],"en-ko":[97.2,5],"en-ru":[99.2,5],"en-tr":[93.4,5],"en-vi":[96.6,5],"en-zh":[85.4,5],"es-en":[83,5],"es-fr":[98.4,5],"es-ko":[95,5],"fa-ar":[85,5],"fa-de":[82,5],"fa-en":[90,5],"fr-en":[85,5],"fr-es":[87.6,5],"fr-id":[90,5],"id-en":[100,5],"id-fr":[91.4,5],"ko-ar":[82.6,5],"ko-en":[94,5],"ko-es":[82.2,5],"ko-zh":[83.2,5],"ru-en":[100,5],"ru-zh":[98.6,5],"tr-de":[67.5,4],"tr-en":[80,5],"tr-vi":[87.6,5],"vi-en":[82.6,5],"vi-tr":[91.6,5],"vi-zh":[73.6,5],"zh-ar":[90.6,5],"zh-en":[97,5],"zh-ko":[94.4,5],"zh-ru":[76,5],"zh-vi":[98,5]},"local":true,"rubric":{"accuracy":79.24,"naturalness":82.71,"register":93.19,"major_error":37.88,"calque":12.94}},"judge_wmt":{"cells":{"en-ar":[69.75,4],"en-de":[87.2,5],"en-es":[85,5],"en-fa":[79.4,5],"en-fr":[85.2,5],"en-id":[88.2,5],"en-ko":[84.4,5],"en-ru":[55,5],"en-tr":[90.6,5],"en-vi":[83.6,5],"en-zh":[86.8,5]},"value":81.5925925925926,"n":54,"matched":81.5925925925926,"baseline":{"en-ar":[69.75,4],"en-de":[87.2,5],"en-es":[85,5],"en-fa":[79.4,5],"en-fr":[85.2,5],"en-id":[88.2,5],"en-ko":[84.4,5],"en-ru":[55,5],"en-tr":[90.6,5],"en-vi":[83.6,5],"en-zh":[86.8,5]},"local":true,"rubric":{"accuracy":82.74,"naturalness":82.67,"register":90.93,"major_error":37.04,"calque":24.07}}},"cps":518.8,"mib":44.55},"mlkit":{"label":"Google ML Kit","panels":{"mx_flores":{"cells":{"ar-en":[7.71861,200],"ar-fa":[8.99217,200],"ar-ko":[11.15373,200],"ar-zh":[9.9552,200],"de-en":[5.33165,200],"de-fa":[7.79703,200],"de-tr":[11.41381,200],"en-ar":[5.41847,200],"en-de":[4.26409,200],"en-es":[4.36914,200],"en-fa":[6.45046,200],"en-fr":[4.46656,200],"en-id":[3.78522,200],"en-ko":[7.64666,200],"en-ru":[7.82585,200],"en-tr":[9.3003,200],"en-vi":[4.54815,200],"en-zh":[6.91223,200],"es-en":[4.97239,200],"es-fr":[6.07878,200],"es-ko":[9.60056,200],"fa-ar":[7.86722,200],"fa-de":[7.08575,200],"fa-en":[6.86835,200],"fr-en":[3.818,200],"fr-es":[4.94536,200],"fr-id":[5.2373,200],"id-en":[3.73199,200],"id-fr":[5.81001,200],"ko-ar":[9.88346,200],"ko-en":[8.18535,200],"ko-es":[10.20093,200],"ko-zh":[8.9349,200],"ru-en":[5.29366,200],"ru-zh":[8.21465,200],"tr-de":[7.27502,200],"tr-en":[7.3493,200],"tr-vi":[8.91299,200],"vi-en":[5.10111,200],"vi-tr":[10.81013,200],"vi-zh":[7.66979,200],"zh-ar":[8.01928,200],"zh-en":[5.58361,200],"zh-ko":[8.12008,200],"zh-ru":[9.25849,200],"zh-vi":[6.56122,200]},"value":7.146500227554985,"n":9200,"local":true},"comet_flores":{"cells":{"ar-en":[76.03878,200],"ar-fa":[68.91912,200],"ar-ko":[65.99065,200],"ar-zh":[64.94536,200],"de-en":[82.17769,200],"de-fa":[69.68211,200],"de-tr":[71.89861,200],"en-ar":[77.5339,200],"en-de":[73.81251,200],"en-es":[79.93395,200],"en-fa":[74.26235,200],"en-fr":[78.94192,200],"en-id":[87.0766,200],"en-ko":[75.6811,200],"en-ru":[73.91197,200],"en-tr":[78.58662,200],"en-vi":[82.45686,200],"en-zh":[72.43819,200],"es-en":[81.11949,200],"es-fr":[74.044,200],"es-ko":[69.09188,200],"fa-ar":[72.30835,200],"fa-de":[64.65481,200],"fa-en":[77.97101,200],"fr-en":[85.08113,200],"fr-es":[79.55677,200],"fr-id":[82.63422,200],"id-en":[84.82032,200],"id-fr":[74.74769,200],"ko-ar":[66.01096,200],"ko-en":[74.10878,200],"ko-es":[65.63098,200],"ko-zh":[66.54242,200],"ru-en":[80.27158,200],"ru-zh":[69.6999,200],"tr-de":[63.65083,200],"tr-en":[77.64296,200],"tr-vi":[73.28812,200],"vi-en":[80.39354,200],"vi-tr":[71.54225,200],"vi-zh":[71.01749,200],"zh-ar":[69.29777,200],"zh-en":[76.65571,200],"zh-ko":[71.86799,200],"zh-ru":[68.16141,200],"zh-vi":[76.90861,200]},"value":74.41324422007021,"n":9200,"local":true},"mx_wmt":{"cells":{"en-ar":[9.77009,200],"en-de":[7.93866,200],"en-es":[7.7083,200],"en-fa":[10.5527,200],"en-fr":[8.16094,200],"en-id":[7.81797,200],"en-ko":[11.2599,200],"en-ru":[13.59871,200],"en-tr":[14.34734,200],"en-vi":[8.08775,200],"en-zh":[9.76446,200]},"value":9.9097119140625,"n":2200,"local":true},"comet_wmt":{"cells":{"en-ar":[67.32684,200],"en-de":[60.51886,200],"en-es":[72.31039,200],"en-fa":[64.80717,200],"en-fr":[67.49294,200],"en-id":[77.31986,200],"en-ko":[65.98868,200],"en-ru":[61.11293,200],"en-tr":[66.27335,200],"en-vi":[72.16822,200],"en-zh":[64.68371,200]},"value":67.27299674380909,"n":2200,"local":true},"judge_flores":{"cells":{"ar-en":[16,5],"ar-fa":[36,5],"ar-ko":[18,5],"ar-zh":[34,5],"de-en":[34,5],"de-fa":[52.6,5],"de-tr":[30,5],"en-ar":[25,5],"en-de":[53,5],"en-es":[60,5],"en-fa":[36,5],"en-fr":[51.4,5],"en-id":[67.8,5],"en-ko":[49.4,5],"en-ru":[38.75,4],"en-tr":[50.6,5],"en-vi":[68.4,5],"en-zh":[36.6,5],"es-en":[66.6,5],"es-fr":[73.6,5],"es-ko":[25.4,5],"fa-ar":[49,5],"fa-de":[37,5],"fa-en":[43,5],"fr-en":[74.4,5],"fr-es":[61.6,5],"fr-id":[70.6,5],"id-en":[94.2,5],"id-fr":[61.4,5],"ko-ar":[49,5],"ko-en":[41,5],"ko-es":[54.4,5],"ko-zh":[18,5],"ru-en":[60.4,5],"ru-zh":[38,5],"tr-de":[27.5,4],"tr-en":[31,5],"tr-vi":[37,5],"vi-en":[70.2,5],"vi-tr":[42.4,5],"vi-zh":[46,5],"zh-ar":[38.6,5],"zh-en":[37,5],"zh-ko":[42.4,5],"zh-ru":[23,5],"zh-vi":[75.6,5]},"value":46.76754385964912,"n":228,"matched":88.51754385964912,"baseline":{"ar-en":[54,5],"ar-fa":[79.8,5],"ar-ko":[79.6,5],"ar-zh":[99.6,5],"de-en":[94.6,5],"de-fa":[84.4,5],"de-tr":[89,5],"en-ar":[85,5],"en-de":[87.2,5],"en-es":[95.4,5],"en-fa":[96.6,5],"en-fr":[98,5],"en-id":[87.6,5],"en-ko":[97.2,5],"en-ru":[99.5,4],"en-tr":[93.4,5],"en-vi":[96.6,5],"en-zh":[85.4,5],"es-en":[83,5],"es-fr":[98.4,5],"es-ko":[95,5],"fa-ar":[85,5],"fa-de":[82,5],"fa-en":[90,5],"fr-en":[85,5],"fr-es":[87.6,5],"fr-id":[90,5],"id-en":[100,5],"id-fr":[91.4,5],"ko-ar":[82.6,5],"ko-en":[94,5],"ko-es":[82.2,5],"ko-zh":[83.2,5],"ru-en":[100,5],"ru-zh":[98.6,5],"tr-de":[67.5,4],"tr-en":[80,5],"tr-vi":[87.6,5],"vi-en":[82.6,5],"vi-tr":[91.6,5],"vi-zh":[73.6,5],"zh-ar":[90.6,5],"zh-en":[97,5],"zh-ko":[94.4,5],"zh-ru":[76,5],"zh-vi":[98,5]},"local":true,"rubric":{"accuracy":46.87,"naturalness":46.04,"register":63.27,"major_error":78.07,"calque":37.28}},"judge_wmt":{"cells":{"en-ar":[31.25,4],"en-de":[21,5],"en-es":[34,5],"en-fa":[43,5],"en-fr":[34,5],"en-id":[55,5],"en-ko":[28,5],"en-ru":[23,5],"en-tr":[31,5],"en-vi":[30,5],"en-zh":[25,5]},"value":32.31481481481482,"n":54,"matched":81.5925925925926,"baseline":{"en-ar":[69.75,4],"en-de":[87.2,5],"en-es":[85,5],"en-fa":[79.4,5],"en-fr":[85.2,5],"en-id":[88.2,5],"en-ko":[84.4,5],"en-ru":[55,5],"en-tr":[90.6,5],"en-vi":[83.6,5],"en-zh":[86.8,5]},"local":true,"rubric":{"accuracy":31.02,"naturalness":28.06,"register":42.22,"major_error":94.44,"calque":87.04}}},"mib":20.1,"estimate":true,"cps":1534.1,"device":"Android x86-64 emulator · 10 warm requests, one at a time"},"apple":{"label":"Apple Translate","panels":{"mx_flores":{"cells":{"ar-en":[2.68799,200],"ar-ko":[3.37055,200],"ar-zh":[3.47274,200],"de-en":[1.92317,200],"de-tr":[4.30935,200],"en-ar":[1.91295,200],"en-de":[0.9363,200],"en-es":[1.92313,200],"en-fr":[1.6773,200],"en-id":[1.73282,200],"en-ko":[2.17089,200],"en-ru":[2.86328,200],"en-tr":[3.3961,200],"en-vi":[1.82998,200],"en-zh":[2.18257,200],"es-en":[2.47907,200],"es-fr":[2.16921,200],"es-ko":[2.75142,200],"fr-en":[2.2285,200],"fr-es":[2.12502,200],"fr-id":[2.35682,200],"id-en":[1.86853,200],"id-fr":[2.40857,200],"ko-ar":[3.04995,200],"ko-en":[2.32801,200],"ko-es":[2.76615,200],"ko-zh":[2.87257,200],"ru-en":[2.57854,200],"ru-zh":[2.72862,200],"tr-de":[1.65824,200],"tr-en":[2.31093,200],"tr-vi":[2.52022,200],"vi-en":[2.05466,200],"vi-tr":[4.35052,200],"vi-zh":[2.79688,200],"zh-ar":[2.2538,200],"zh-en":[1.63929,200],"zh-ko":[2.134,200],"zh-ru":[2.90909,200],"zh-vi":[2.05086,200]},"value":2.444464576721191,"n":8000,"local":true},"comet_flores":{"cells":{"ar-en":[86.31243,200],"ar-ko":[85.30473,200],"ar-zh":[84.24325,200],"de-en":[89.24521,200],"de-tr":[86.41153,200],"en-ar":[87.61336,200],"en-de":[88.32874,200],"en-es":[86.80796,200],"en-fr":[88.3426,200],"en-id":[91.58423,200],"en-ko":[90.04914,200],"en-ru":[87.29544,200],"en-tr":[90.08269,200],"en-vi":[90.02411,200],"en-zh":[88.14619,200],"es-en":[86.78691,200],"es-fr":[85.363,200],"es-ko":[86.61418,200],"fr-en":[88.89264,200],"fr-es":[85.91259,200],"fr-id":[88.52175,200],"id-en":[89.07131,200],"id-fr":[85.08509,200],"ko-ar":[83.03213,200],"ko-en":[87.84153,200],"ko-es":[84.04298,200],"ko-zh":[85.85068,200],"ru-en":[86.14976,200],"ru-zh":[85.253,200],"tr-de":[83.98375,200],"tr-en":[88.94216,200],"tr-vi":[87.18235,200],"vi-en":[87.54814,200],"vi-tr":[86.26162,200],"vi-zh":[86.21465,200],"zh-ar":[84.46814,200],"zh-en":[87.01574,200],"zh-ko":[88.15876,200],"zh-ru":[85.388,200],"zh-vi":[88.10924,200]},"value":87.03704247236251,"n":8000,"local":true},"mx_wmt":{"cells":{"en-ar":[3.59758,200],"en-de":[1.76571,200],"en-es":[2.90728,200],"en-fr":[3.14135,200],"en-id":[3.47929,200],"en-ko":[3.20645,200],"en-ru":[4.42305,200],"en-tr":[5.13354,200],"en-vi":[2.86726,200],"en-zh":[3.29716,200]},"value":3.3818641052246092,"n":2000,"local":true},"comet_wmt":{"cells":{"en-ar":[81.79421,200],"en-de":[83.05353,200],"en-es":[84.83953,200],"en-fr":[83.34238,200],"en-id":[87.39291,200],"en-ko":[88.21563,200],"en-ru":[82.13259,200],"en-tr":[86.75881,200],"en-vi":[86.45113,200],"en-zh":[84.35042,200]},"value":84.8331125831604,"n":2000,"local":true},"judge_flores":{"cells":{"ar-en":[83.6,5],"ar-ko":[73.8,5],"ar-zh":[92,5],"de-en":[93,5],"de-tr":[76,5],"en-ar":[89,5],"en-de":[96.6,5],"en-es":[98.6,5],"en-fr":[92.2,5],"en-id":[85.8,5],"en-ko":[88,5],"en-ru":[79.4,5],"en-tr":[96.6,5],"en-vi":[98.8,5],"en-zh":[86.4,5],"es-en":[97,5],"es-fr":[98.4,5],"es-ko":[96.8,5],"fr-en":[87.4,5],"fr-es":[84,5],"fr-id":[86,5],"id-en":[99.6,5],"id-fr":[95,5],"ko-ar":[87.4,5],"ko-en":[96.4,5],"ko-es":[84.8,5],"ko-zh":[80,5],"ru-en":[100,5],"ru-zh":[87.4,5],"tr-de":[68,4],"tr-en":[99,5],"tr-vi":[92,5],"vi-en":[100,5],"vi-tr":[93.2,5],"vi-zh":[85,5],"zh-ar":[90.6,5],"zh-en":[90,5],"zh-ko":[93,5],"zh-ru":[77,5],"zh-vi":[85.6,5]},"value":89.69346733668341,"n":199,"matched":88.89949748743719,"baseline":{"ar-en":[54,5],"ar-ko":[79.6,5],"ar-zh":[99.6,5],"de-en":[94.6,5],"de-tr":[89,5],"en-ar":[85,5],"en-de":[87.2,5],"en-es":[95.4,5],"en-fr":[98,5],"en-id":[87.6,5],"en-ko":[97.2,5],"en-ru":[99.2,5],"en-tr":[93.4,5],"en-vi":[96.6,5],"en-zh":[85.4,5],"es-en":[83,5],"es-fr":[98.4,5],"es-ko":[95,5],"fr-en":[85,5],"fr-es":[87.6,5],"fr-id":[90,5],"id-en":[100,5],"id-fr":[91.4,5],"ko-ar":[82.6,5],"ko-en":[94,5],"ko-es":[82.2,5],"ko-zh":[83.2,5],"ru-en":[100,5],"ru-zh":[98.6,5],"tr-de":[67.5,4],"tr-en":[80,5],"tr-vi":[87.6,5],"vi-en":[82.6,5],"vi-tr":[91.6,5],"vi-zh":[73.6,5],"zh-ar":[90.6,5],"zh-en":[97,5],"zh-ko":[94.4,5],"zh-ru":[76,5],"zh-vi":[98,5]},"local":true,"rubric":{"accuracy":90.8,"naturalness":89.94,"register":97.01,"major_error":17.09,"calque":10.55}},"judge_wmt":{"cells":{"en-ar":[68.5,4],"en-de":[77.4,5],"en-es":[86.2,5],"en-fr":[86.2,5],"en-id":[84.2,5],"en-ko":[83,5],"en-ru":[63,5],"en-tr":[69.6,5],"en-vi":[79.4,5],"en-zh":[79,5]},"value":77.83673469387755,"n":49,"matched":81.81632653061224,"baseline":{"en-ar":[69.75,4],"en-de":[87.2,5],"en-es":[85,5],"en-fr":[85.2,5],"en-id":[88.2,5],"en-ko":[84.4,5],"en-ru":[55,5],"en-tr":[90.6,5],"en-vi":[83.6,5],"en-zh":[86.8,5]},"local":true,"rubric":{"accuracy":79.8,"naturalness":79.53,"register":89.39,"major_error":46.94,"calque":28.57}}},"mib":326.6,"estimate":true,"cps":211.0,"device":"Apple M5 Pro · supplied timing for 10,000 FLORES and WMT requests"},"bergamot":{"label":"Mozilla Bergamot","panels":{"mx_flores":{"cells":{"ar-en":[3.22628,200],"ar-fa":[3.81514,200],"ar-ko":[5.04702,200],"de-en":[2.4655,200],"de-fa":[3.6437,200],"de-tr":[6.01673,200],"en-ar":[2.75744,200],"en-de":[1.28734,200],"en-es":[2.44502,200],"en-fa":[3.19852,200],"en-fr":[2.40726,200],"en-id":[2.35966,200],"en-ko":[3.70112,200],"en-ru":[2.68979,200],"en-tr":[4.72028,200],"en-vi":[2.64875,200],"es-en":[3.04231,200],"es-fr":[3.30801,200],"es-ko":[4.74281,200],"fa-ar":[4.10229,200],"fa-de":[2.87391,200],"fa-en":[3.72838,200],"fr-en":[2.52772,200],"fr-es":[2.8186,200],"fr-id":[3.09593,200],"id-en":[2.92595,200],"id-fr":[3.86891,200],"ko-ar":[4.46209,200],"ko-en":[3.21696,200],"ko-es":[4.38183,200],"ru-en":[2.98274,200],"tr-de":[2.659,200],"tr-en":[3.64051,200],"tr-vi":[4.08275,200],"vi-en":[3.36927,200],"vi-tr":[6.96976,200],"zh-ar":[3.22143,200],"zh-en":[1.96988,200],"zh-ko":[3.54285,200],"zh-ru":[2.93075,200],"zh-vi":[2.77118,200]},"value":3.4064719986334078,"n":8200,"local":true},"comet_flores":{"cells":{"ar-en":[85.83255,200],"ar-fa":[82.32864,200],"ar-ko":[80.7913,200],"de-en":[88.48912,200],"de-fa":[81.34979,200],"de-tr":[83.21499,200],"en-ar":[85.60919,200],"en-de":[86.69693,200],"en-es":[85.3202,200],"en-fa":[84.25237,200],"en-fr":[86.29278,200],"en-id":[90.5289,200],"en-ko":[85.96311,200],"en-ru":[87.75271,200],"en-tr":[87.18463,200],"en-vi":[87.68913,200],"es-en":[86.04174,200],"es-fr":[82.22044,200],"es-ko":[81.41271,200],"fa-ar":[83.09444,200],"fa-de":[79.55802,200],"fa-en":[85.19641,200],"fr-en":[88.63682,200],"fr-es":[84.65439,200],"fr-id":[87.91051,200],"id-en":[87.27819,200],"id-fr":[80.90599,200],"ko-ar":[80.81536,200],"ko-en":[86.48616,200],"ko-es":[80.36236,200],"ru-en":[85.84772,200],"tr-de":[80.70947,200],"tr-en":[87.00125,200],"tr-vi":[84.74328,200],"vi-en":[84.81281,200],"vi-tr":[81.12465,200],"zh-ar":[82.19623,200],"zh-en":[86.81477,200],"zh-ko":[84.05251,200],"zh-ru":[85.47847,200],"zh-vi":[86.88559,200]},"value":84.72040558093931,"n":8200,"local":true},"mx_wmt":{"cells":{"en-ar":[5.11303,200],"en-de":[2.58956,200],"en-es":[3.92354,200],"en-fa":[5.83408,200],"en-fr":[4.43295,200],"en-id":[5.47922,200],"en-ko":[6.27769,200],"en-ru":[5.56477,200],"en-tr":[7.83797,200],"en-vi":[4.61546,200]},"value":5.166825927734375,"n":2000,"local":true},"comet_wmt":{"cells":{"en-ar":[78.137,200],"en-de":[79.69985,200],"en-es":[82.03334,200],"en-fa":[77.04546,200],"en-fr":[79.36737,200],"en-id":[82.47314,200],"en-ko":[79.96239,200],"en-ru":[80.04264,200],"en-tr":[81.39152,200],"en-vi":[81.38084,200]},"value":80.15335432815552,"n":2000,"local":true},"judge_flores":{"cells":{"ar-en":[60,5],"ar-fa":[77.6,5],"ar-ko":[52.6,5],"de-en":[95.2,5],"de-fa":[87.2,5],"de-tr":[83.4,5],"en-ar":[79,5],"en-de":[98.2,5],"en-es":[98.4,5],"en-fa":[66.6,5],"en-fr":[59.6,5],"en-id":[73.4,5],"en-ko":[64.4,5],"en-ru":[75,5],"en-tr":[71,5],"en-vi":[88.2,5],"es-en":[95.75,4],"es-fr":[81,4],"es-ko":[62.4,5],"fa-ar":[72.6,5],"fa-de":[64,5],"fa-en":[67,5],"fr-en":[86,5],"fr-es":[87,5],"fr-id":[86,5],"id-en":[90,5],"id-fr":[66.6,5],"ko-ar":[75,5],"ko-en":[84,5],"ko-es":[77.8,5],"ru-en":[83.2,5],"tr-de":[82.5,4],"tr-en":[72.4,5],"tr-vi":[74,5],"vi-en":[85,5],"vi-tr":[79.6,5],"zh-ar":[80.6,5],"zh-en":[85,5],"zh-ko":[69.6,5],"zh-ru":[73.6,5],"zh-vi":[82.2,5]},"value":77.74257425742574,"n":202,"matched":88.84158415841584,"baseline":{"ar-en":[54,5],"ar-fa":[79.8,5],"ar-ko":[79.6,5],"de-en":[94.6,5],"de-fa":[84.4,5],"de-tr":[89,5],"en-ar":[85,5],"en-de":[87.2,5],"en-es":[95.4,5],"en-fa":[96.6,5],"en-fr":[98,5],"en-id":[87.6,5],"en-ko":[97.2,5],"en-ru":[99.2,5],"en-tr":[93.4,5],"en-vi":[96.6,5],"es-en":[93.75,4],"es-fr":[100,4],"es-ko":[95,5],"fa-ar":[85,5],"fa-de":[82,5],"fa-en":[90,5],"fr-en":[85,5],"fr-es":[87.6,5],"fr-id":[90,5],"id-en":[100,5],"id-fr":[91.4,5],"ko-ar":[82.6,5],"ko-en":[94,5],"ko-es":[82.2,5],"ru-en":[100,5],"tr-de":[67.5,4],"tr-en":[80,5],"tr-vi":[87.6,5],"vi-en":[82.6,5],"vi-tr":[91.6,5],"zh-ar":[90.6,5],"zh-en":[97,5],"zh-ko":[94.4,5],"zh-ru":[76,5],"zh-vi":[98,5]},"local":true,"rubric":{"accuracy":80.14,"naturalness":77.12,"register":89.58,"major_error":34.65,"calque":22.77}},"judge_wmt":{"cells":{"en-ar":[67.25,4],"en-de":[64.6,5],"en-es":[59.6,5],"en-fa":[58.4,5],"en-fr":[86.4,5],"en-id":[66,5],"en-ko":[71.4,5],"en-ru":[49,5],"en-tr":[60,5],"en-vi":[67.8,5]},"value":65,"n":49,"matched":81.06122448979592,"baseline":{"en-ar":[69.75,4],"en-de":[87.2,5],"en-es":[85,5],"en-fa":[79.4,5],"en-fr":[85.2,5],"en-id":[88.2,5],"en-ko":[84.4,5],"en-ru":[55,5],"en-tr":[90.6,5],"en-vi":[83.6,5]},"local":true,"rubric":{"accuracy":68.63,"naturalness":61.27,"register":75.51,"major_error":61.22,"calque":69.39}}},"cps":3119.2,"mib":21.37},"tg4b":{"label":"TranslateGemma 4B","panels":{"mx_flores":{"cells":{"am-en":[5.54104,200],"en-he":[3.06741,200],"en-hi":[3.00158,200],"en-it":[1.70014,200],"en-ja":[2.23931,200],"en-kk":[10.47189,200],"en-my":[10.81023,200],"en-pl":[2.28651,200],"en-pt":[1.51998,200],"en-sr":[3.31811,200],"en-th":[2.43142,200],"he-en":[2.58633,200],"hi-en":[2.69242,200],"it-en":[2.10819,200],"ja-en":[2.02927,200],"ka-en":[3.78763,200],"pl-en":[2.4273,200],"pt-en":[1.94491,200],"sr-en":[2.53959,200],"th-en":[1.90384,200],"az-kk":[11.29445,200],"hi-ur":[5.56054,200],"nl-sv":[2.53972,200],"pl-cs":[3.30407,200],"pt-it":[2.04282,200],"sr-bg":[2.71185,200],"ar-en":[2.73418,200],"ar-fa":[2.47725,200],"ar-ko":[3.64771,200],"ar-zh":[3.19315,200],"de-uk":[2.45686,200],"en-uk":[2.18484,200],"en-uz":[12.72328,200],"ru-uk":[2.03332,200],"ru-uz":[14.50434,200],"tr-uz":[12.40555,200],"uk-de":[1.82824,200],"uk-en":[2.51177,200],"uk-ru":[2.18741,200],"uk-uz":[14.66695,200],"uz-en":[3.69396,200],"uz-ru":[3.44544,200],"uz-tr":[6.30469,200],"uz-uk":[4.16767,200],"de-en":[1.98458,200],"de-fa":[2.46053,200],"de-tr":[4.92629,200],"en-ar":[2.09009,200],"en-de":[0.9749,200],"en-es":[1.70335,200],"en-fa":[2.06981,200],"en-fr":[1.78527,200],"en-id":[1.46432,200],"en-ko":[2.18353,200],"en-ru":[1.6874,200],"en-tr":[3.61976,200],"en-vi":[1.89074,200],"en-zh":[1.87436,200],"es-en":[2.16756,200],"es-fr":[2.06209,200],"es-ko":[2.79799,200],"fa-ar":[2.87579,200],"fa-de":[1.83983,200],"fa-en":[2.63305,200],"fr-en":[2.16699,200],"fr-es":[2.00967,200],"fr-id":[2.02379,200],"id-en":[1.69488,200],"id-fr":[2.12657,200],"ko-ar":[3.09354,200],"ko-en":[2.19197,200],"ko-es":[2.58401,200],"ko-zh":[2.47275,200],"ru-en":[2.41676,200],"ru-zh":[2.42358,200],"tr-de":[1.59145,200],"tr-en":[2.17455,200],"tr-vi":[2.60259,200],"vi-en":[2.20064,200],"vi-tr":[4.54456,200],"vi-zh":[2.60863,200],"zh-ar":[2.21233,200],"zh-en":[1.55715,200],"zh-ko":[2.12401,200],"zh-ru":[2.05316,200],"zh-vi":[2.02217,200]},"value":3.3606297082679215,"n":17200,"local":true},"comet_flores":{"cells":{"am-en":[82.63778,200],"en-he":[86.07271,200],"en-hi":[81.07494,200],"en-it":[88.85077,200],"en-ja":[91.07654,200],"en-kk":[77.1855,200],"en-my":[74.67428,200],"en-pl":[89.13117,200],"en-pt":[89.64552,200],"en-sr":[81.86775,200],"en-th":[88.18926,200],"he-en":[87.3129,200],"hi-en":[88.98537,200],"it-en":[88.21732,200],"ja-en":[87.52435,200],"ka-en":[85.26665,200],"pl-en":[86.70267,200],"pt-en":[89.22591,200],"sr-en":[86.89789,200],"th-en":[87.31363,200],"az-kk":[72.56611,200],"hi-ur":[77.07078,200],"nl-sv":[86.84643,200],"pl-cs":[89.80116,200],"pt-it":[88.38715,200],"sr-bg":[89.47169,200],"ar-en":[86.71898,200],"ar-fa":[84.75532,200],"ar-ko":[84.79717,200],"ar-zh":[85.13386,200],"de-uk":[88.54215,200],"en-uk":[89.62363,200],"en-uz":[38.99048,200],"ru-uk":[92.19614,200],"ru-uz":[38.39308,200],"tr-uz":[38.69607,200],"uk-de":[83.98546,200],"uk-en":[87.01399,200],"uk-ru":[91.81595,200],"uk-uz":[37.29239,200],"uz-en":[85.5248,200],"uz-ru":[85.43255,200],"uz-tr":[83.06439,200],"uz-uk":[85.39264,200],"de-en":[88.90042,200],"de-fa":[84.58968,200],"de-tr":[85.55244,200],"en-ar":[87.26065,200],"en-de":[87.10534,200],"en-es":[87.28074,200],"en-fa":[87.27785,200],"en-fr":[87.93951,200],"en-id":[91.66647,200],"en-ko":[89.70073,200],"en-ru":[90.10185,200],"en-tr":[89.24855,200],"en-vi":[89.38026,200],"en-zh":[88.16257,200],"es-en":[87.23186,200],"es-fr":[85.74558,200],"es-ko":[87.05346,200],"fa-ar":[84.78093,200],"fa-de":[83.12061,200],"fa-en":[87.46696,200],"fr-en":[88.98228,200],"fr-es":[86.31335,200],"fr-id":[89.50489,200],"id-en":[89.36312,200],"id-fr":[85.71931,200],"ko-ar":[83.9469,200],"ko-en":[87.71686,200],"ko-es":[84.61854,200],"ko-zh":[86.85774,200],"ru-en":[86.61822,200],"ru-zh":[86.06709,200],"tr-de":[83.83704,200],"tr-en":[88.9055,200],"tr-vi":[86.65097,200],"vi-en":[87.58088,200],"vi-tr":[85.71964,200],"vi-zh":[87.19999,200],"zh-ar":[84.37024,200],"zh-en":[86.94818,200],"zh-ko":[88.26523,200],"zh-ru":[88.79158,200],"zh-vi":[87.88604,200]},"value":84.31157350329465,"n":17200,"local":true},"mx_wmt":{"cells":{"en-ar":[3.4313,200],"en-de":[1.57667,200],"en-es":[2.47832,200],"en-fa":[2.94071,200],"en-fr":[2.68353,200],"en-id":[2.62751,200],"en-ko":[3.22398,200],"en-ru":[2.76196,200],"en-tr":[4.96625,200],"en-vi":[2.5075,200],"en-zh":[2.58468,200]},"value":2.8893089710582385,"n":2200,"local":true},"comet_wmt":{"cells":{"en-ar":[82.14666,200],"en-de":[83.25219,200],"en-es":[84.69584,200],"en-fa":[85.41471,200],"en-fr":[84.02193,200],"en-id":[87.81382,200],"en-ko":[88.07701,200],"en-ru":[86.35497,200],"en-tr":[86.67341,200],"en-vi":[86.56393,200],"en-zh":[85.96277,200]},"value":85.54338501323353,"n":2200,"local":true},"judge_flores":{"cells":{"am-en":[67.6,5],"en-he":[49,5],"en-hi":[96,5],"en-it":[93.2,5],"en-ja":[94,5],"en-kk":[20,5],"en-my":[15,5],"en-pl":[90.2,5],"en-pt":[96.6,5],"en-sr":[33.75,4],"en-th":[96.6,5],"he-en":[92.4,5],"hi-en":[95.2,5],"it-en":[98,5],"ja-en":[94.4,5],"ka-en":[80.4,5],"pl-en":[99.6,5],"pt-en":[91,5],"sr-en":[89,5],"th-en":[98.4,5],"az-kk":[23.6,5],"hi-ur":[72,5],"nl-sv":[84.4,5],"pl-cs":[94.5,4],"pt-it":[93,5],"sr-bg":[71.75,4],"ar-en":[93,5],"ar-fa":[71.6,5],"ar-ko":[70.2,5],"ar-zh":[86.4,5],"de-uk":[89.6,5],"en-uk":[83,5],"en-uz":[14,5],"ru-uk":[93.8,5],"ru-uz":[7.5,4],"tr-uz":[33.75,4],"uk-de":[74,5],"uk-en":[94,5],"uk-ru":[95.6,5],"uk-uz":[24,5],"uz-en":[91.6,5],"uz-ru":[56.4,5],"uz-tr":[54.5,4],"uz-uk":[63.6,5],"de-en":[86.6,5],"de-fa":[69,5],"de-tr":[96.4,5],"en-ar":[81,5],"en-de":[80.2,5],"en-es":[95.4,5],"en-fa":[74.6,5],"en-fr":[94,5],"en-id":[92.4,5],"en-ko":[92,5],"en-ru":[90.2,5],"en-tr":[75.4,5],"en-vi":[96.4,5],"en-zh":[92.2,5],"es-en":[99.6,5],"es-fr":[89,5],"es-ko":[90.4,5],"fa-ar":[72.6,5],"fa-de":[89.8,5],"fa-en":[90,4],"fr-en":[94,5],"fr-es":[97.2,5],"fr-id":[91,5],"id-en":[100,5],"id-fr":[93,5],"ko-ar":[77.8,5],"ko-en":[93.2,5],"ko-es":[92.8,5],"ko-zh":[75.6,5],"ru-en":[100,5],"ru-zh":[94,5],"tr-de":[61.5,4],"tr-en":[85,5],"tr-vi":[90.4,5],"vi-en":[100,5],"vi-tr":[82,5],"vi-zh":[90,5],"zh-ar":[82.8,5],"zh-en":[95,5],"zh-ko":[88.6,5],"zh-ru":[90.4,5],"zh-vi":[96,5]},"value":81.21090047393365,"n":422,"matched":79.14454976303317,"baseline":{"am-en":[50,5],"en-he":[57.6,5],"en-hi":[70,5],"en-it":[88,5],"en-ja":[68.8,5],"en-kk":[69,5],"en-my":[62,5],"en-pl":[51.6,5],"en-pt":[77,5],"en-sr":[46.25,4],"en-th":[89.6,5],"he-en":[61,5],"hi-en":[67,5],"it-en":[58,5],"ja-en":[84,5],"ka-en":[38,5],"pl-en":[77.8,5],"pt-en":[65,5],"sr-en":[54,5],"th-en":[66,5],"az-kk":[58.4,5],"hi-ur":[50,5],"nl-sv":[50,5],"pl-cs":[33.75,4],"pt-it":[64,5],"sr-bg":[72.5,4],"ar-en":[54,5],"ar-fa":[79.8,5],"ar-ko":[79.6,5],"ar-zh":[99.6,5],"de-uk":[94.4,5],"en-uk":[90.6,5],"en-uz":[77.8,5],"ru-uk":[94,5],"ru-uz":[79.25,4],"tr-uz":[67.5,4],"uk-de":[70.6,5],"uk-en":[49,5],"uk-ru":[85.8,5],"uk-uz":[75.8,5],"uz-en":[87.8,5],"uz-ru":[65.6,5],"uz-tr":[84.25,4],"uz-uk":[58.8,5],"de-en":[94.6,5],"de-fa":[84.4,5],"de-tr":[89,5],"en-ar":[85,5],"en-de":[87.2,5],"en-es":[95.4,5],"en-fa":[96.6,5],"en-fr":[98,5],"en-id":[87.6,5],"en-ko":[97.2,5],"en-ru":[99.2,5],"en-tr":[93.4,5],"en-vi":[96.6,5],"en-zh":[85.4,5],"es-en":[83,5],"es-fr":[98.4,5],"es-ko":[95,5],"fa-ar":[85,5],"fa-de":[82,5],"fa-en":[100,4],"fr-en":[85,5],"fr-es":[87.6,5],"fr-id":[90,5],"id-en":[100,5],"id-fr":[91.4,5],"ko-ar":[82.6,5],"ko-en":[94,5],"ko-es":[82.2,5],"ko-zh":[83.2,5],"ru-en":[100,5],"ru-zh":[98.6,5],"tr-de":[67.5,4],"tr-en":[80,5],"tr-vi":[87.6,5],"vi-en":[82.6,5],"vi-tr":[91.6,5],"vi-zh":[73.6,5],"zh-ar":[90.6,5],"zh-en":[97,5],"zh-ko":[94.4,5],"zh-ru":[76,5],"zh-vi":[98,5]},"local":true,"rubric":{"accuracy":80.08,"naturalness":86.34,"register":92.5,"major_error":31.28,"calque":6.16}},"judge_wmt":{"cells":{"en-ar":[83.75,4],"en-de":[79.2,5],"en-es":[83.6,5],"en-fa":[86.8,5],"en-fr":[90.2,5],"en-id":[96.8,5],"en-ko":[91.4,5],"en-ru":[90.8,5],"en-tr":[77.4,5],"en-vi":[89.2,5],"en-zh":[79.6,5]},"value":86.29629629629629,"n":54,"matched":81.5925925925926,"baseline":{"en-ar":[69.75,4],"en-de":[87.2,5],"en-es":[85,5],"en-fa":[79.4,5],"en-fr":[85.2,5],"en-id":[88.2,5],"en-ko":[84.4,5],"en-ru":[55,5],"en-tr":[90.6,5],"en-vi":[83.6,5],"en-zh":[86.8,5]},"local":true,"rubric":{"accuracy":86.91,"naturalness":89.44,"register":96.39,"major_error":25.93,"calque":7.41}}},"cps":453.0,"mib":2374.56,"device":"RTX PRO 6000 · llama.cpp Q4_K_M · 10 warm requests, one at a time"},"tg12b":{"label":"TranslateGemma 12B","panels":{"mx_flores":{"cells":{"am-en":[4.01809,200],"en-he":[1.657,200],"en-hi":[2.71451,200],"en-it":[1.50142,200],"en-ja":[1.90165,200],"en-kk":[4.12778,200],"en-my":[5.29424,200],"en-pl":[1.71177,200],"en-pt":[1.36579,200],"en-sr":[2.90326,200],"en-th":[1.92068,200],"he-en":[1.95422,200],"hi-en":[2.25243,200],"it-en":[1.9601,200],"ja-en":[1.72805,200],"ka-en":[2.74984,200],"pl-en":[2.26638,200],"pt-en":[1.64185,200],"sr-en":[2.11674,200],"th-en":[1.51372,200],"az-kk":[4.6849,200],"hi-ur":[3.32696,200],"nl-sv":[1.85404,200],"pl-cs":[2.40183,200],"pt-it":[1.76515,200],"sr-bg":[1.93402,200],"ar-en":[2.30134,200],"ar-fa":[1.81817,200],"ar-ko":[2.66169,200],"ar-zh":[2.72003,200],"de-uk":[1.92624,200],"en-uk":[1.65843,200],"en-uz":[3.68591,200],"ru-uk":[1.68161,200],"ru-uz":[4.05468,200],"tr-uz":[4.11098,200],"uk-de":[1.41548,200],"uk-en":[2.19219,200],"uk-ru":[1.81748,200],"uk-uz":[4.40056,200],"uz-en":[2.62966,200],"uz-ru":[2.32878,200],"uz-tr":[4.4866,200],"uz-uk":[2.67342,200],"de-en":[1.82408,200],"de-fa":[1.79927,200],"de-tr":[3.57015,200],"en-ar":[1.50207,200],"en-de":[0.78682,200],"en-es":[1.51877,200],"en-fa":[1.53989,200],"en-fr":[1.60708,200],"en-id":[1.33871,200],"en-ko":[1.79448,200],"en-ru":[1.4994,200],"en-tr":[2.57338,200],"en-vi":[1.60179,200],"en-zh":[1.61891,200],"es-en":[1.9925,200],"es-fr":[1.79683,200],"es-ko":[2.12504,200],"fa-ar":[2.25015,200],"fa-de":[1.45345,200],"fa-en":[2.23295,200],"fr-en":[1.93825,200],"fr-es":[1.92261,200],"fr-id":[1.77733,200],"id-en":[1.63231,200],"id-fr":[1.8676,200],"ko-ar":[2.47591,200],"ko-en":[1.98215,200],"ko-es":[2.19668,200],"ko-zh":[2.13168,200],"ru-en":[2.14323,200],"ru-zh":[2.01844,200],"tr-de":[1.17877,200],"tr-en":[1.85196,200],"tr-vi":[2.01411,200],"vi-en":[1.81619,200],"vi-tr":[3.76816,200],"vi-zh":[2.13697,200],"zh-ar":[1.75171,200],"zh-en":[1.46012,200],"zh-ko":[1.71438,200],"zh-ru":[1.54616,200],"zh-vi":[1.78545,200]},"value":2.225181420791981,"n":17200,"local":true},"comet_flores":{"cells":{"am-en":[85.70845,200],"en-he":[88.99207,200],"en-hi":[81.83521,200],"en-it":[89.58145,200],"en-ja":[91.92554,200],"en-kk":[88.81671,200],"en-my":[85.74295,200],"en-pl":[90.69098,200],"en-pt":[89.91577,200],"en-sr":[79.96847,200],"en-th":[89.1971,200],"he-en":[88.27278,200],"hi-en":[89.7432,200],"it-en":[88.41146,200],"ja-en":[88.28268,200],"ka-en":[87.1789,200],"pl-en":[87.03487,200],"pt-en":[89.76951,200],"sr-en":[87.70029,200],"th-en":[88.38684,200],"az-kk":[86.68592,200],"hi-ur":[82.53397,200],"nl-sv":[88.53786,200],"pl-cs":[91.53426,200],"pt-it":[88.99332,200],"sr-bg":[90.9927,200],"ar-en":[87.07325,200],"ar-fa":[86.2538,200],"ar-ko":[86.68089,200],"ar-zh":[86.35342,200],"de-uk":[89.87137,200],"en-uk":[90.56924,200],"en-uz":[89.16038,200],"ru-uk":[92.68047,200],"ru-uz":[86.20623,200],"tr-uz":[87.28127,200],"uk-de":[85.46194,200],"uk-en":[87.56493,200],"uk-ru":[92.59176,200],"uk-uz":[85.88152,200],"uz-en":[87.80811,200],"uz-ru":[88.44638,200],"uz-tr":[86.56824,200],"uz-uk":[88.43529,200],"de-en":[89.477,200],"de-fa":[86.43854,200],"de-tr":[87.80619,200],"en-ar":[88.1866,200],"en-de":[88.22853,200],"en-es":[87.8577,200],"en-fa":[88.50919,200],"en-fr":[88.23965,200],"en-id":[91.82532,200],"en-ko":[90.4493,200],"en-ru":[90.36288,200],"en-tr":[90.43698,200],"en-vi":[90.05672,200],"en-zh":[89.39568,200],"es-en":[87.51756,200],"es-fr":[86.73492,200],"es-ko":[88.1424,200],"fa-ar":[86.37052,200],"fa-de":[84.70846,200],"fa-en":[88.00693,200],"fr-en":[89.17532,200],"fr-es":[86.62534,200],"fr-id":[89.92752,200],"id-en":[89.56785,200],"id-fr":[87.21513,200],"ko-ar":[85.6034,200],"ko-en":[88.52189,200],"ko-es":[85.70172,200],"ko-zh":[87.98468,200],"ru-en":[87.24354,200],"ru-zh":[87.25234,200],"tr-de":[85.88193,200],"tr-en":[89.47773,200],"tr-vi":[88.27838,200],"vi-en":[88.27075,200],"vi-tr":[86.89268,200],"vi-zh":[88.25777,200],"zh-ar":[85.41718,200],"zh-en":[87.2086,200],"zh-ko":[89.0174,200],"zh-ru":[89.6242,200],"zh-vi":[88.53895,200]},"value":88.04368728959282,"n":17200,"local":true},"mx_wmt":{"cells":{"en-ar":[2.77222,200],"en-de":[1.25619,200],"en-es":[2.10686,200],"en-fa":[2.23551,200],"en-fr":[2.4985,200],"en-id":[2.30169,200],"en-ko":[2.48074,200],"en-ru":[2.4624,200],"en-tr":[3.75547,200],"en-vi":[2.21792,200],"en-zh":[2.31623,200]},"value":2.400338883833452,"n":2200,"local":true},"comet_wmt":{"cells":{"en-ar":[84.09066,200],"en-de":[84.69308,200],"en-es":[85.95374,200],"en-fa":[86.98112,200],"en-fr":[84.57192,200],"en-id":[88.34084,200],"en-ko":[89.16914,200],"en-ru":[87.16132,200],"en-tr":[88.25252,200],"en-vi":[86.94916,200],"en-zh":[86.97958,200]},"value":86.64937172456222,"n":2200,"local":true},"judge_flores":{"cells":{"am-en":[74,4],"en-he":[91.4,5],"en-hi":[97.6,5],"en-it":[99,5],"en-ja":[98.6,5],"en-kk":[67,4],"en-my":[47,5],"en-pl":[80.4,5],"en-pt":[99.4,5],"en-sr":[96,5],"en-th":[96.8,5],"he-en":[97,5],"hi-en":[96.2,5],"it-en":[100,5],"ja-en":[99,5],"ka-en":[99.6,5],"pl-en":[100,5],"pt-en":[100,5],"sr-en":[90,5],"th-en":[100,5],"az-kk":[74.6,5],"hi-ur":[93.6,5],"nl-sv":[94,5],"pl-cs":[97.33333,3],"pt-it":[99.6,5],"sr-bg":[79.5,4],"ar-en":[99.2,5],"ar-fa":[86,5],"ar-ko":[69.4,5],"ar-zh":[99.6,5],"de-uk":[97.6,5],"en-uk":[97,5],"en-uz":[82.2,5],"ru-uk":[97.6,5],"ru-uz":[70,4],"tr-uz":[90,5],"uk-de":[98.8,5],"uk-en":[99,5],"uk-ru":[100,5],"uk-uz":[81,5],"uz-en":[99.6,5],"uz-ru":[92.5,4],"uz-tr":[85.5,4],"uz-uk":[88.6,5],"de-en":[99.6,5],"de-fa":[85.4,5],"de-tr":[93.2,5],"en-ar":[94.4,5],"en-de":[86.4,5],"en-es":[99,5],"en-fa":[95.4,5],"en-fr":[93,5],"en-id":[98.6,5],"en-ko":[97.8,5],"en-ru":[92.6,5],"en-tr":[97.2,5],"en-vi":[99.2,5],"en-zh":[98,5],"es-en":[98.6,5],"es-fr":[94.6,5],"es-ko":[98.2,5],"fa-ar":[88.6,5],"fa-de":[95,5],"fa-en":[87.6,5],"fr-en":[89.6,5],"fr-es":[99,5],"fr-id":[97,5],"id-en":[100,5],"id-fr":[94.8,5],"ko-ar":[96.6,5],"ko-en":[98,5],"ko-es":[97.4,5],"ko-zh":[90,5],"ru-en":[100,5],"ru-zh":[99.2,5],"tr-de":[82.25,4],"tr-en":[100,5],"tr-vi":[99.6,5],"vi-en":[95.6,5],"vi-tr":[99,5],"vi-zh":[99.2,5],"zh-ar":[91.6,5],"zh-en":[98.6,5],"zh-ko":[97.8,5],"zh-ru":[90.2,5],"zh-vi":[97.4,5]},"value":93.31828978622327,"n":421,"matched":79.58194774346794,"baseline":{"am-en":[51.25,4],"en-he":[57.6,5],"en-hi":[70,5],"en-it":[88,5],"en-ja":[68.8,5],"en-kk":[83.75,4],"en-my":[62,5],"en-pl":[51.6,5],"en-pt":[77,5],"en-sr":[56,5],"en-th":[89.6,5],"he-en":[61,5],"hi-en":[67,5],"it-en":[58,5],"ja-en":[84,5],"ka-en":[38,5],"pl-en":[77.8,5],"pt-en":[65,5],"sr-en":[54,5],"th-en":[66,5],"az-kk":[58.4,5],"hi-ur":[50,5],"nl-sv":[50,5],"pl-cs":[40,3],"pt-it":[64,5],"sr-bg":[72.5,4],"ar-en":[54,5],"ar-fa":[79.8,5],"ar-ko":[79.6,5],"ar-zh":[99.6,5],"de-uk":[94.4,5],"en-uk":[90.6,5],"en-uz":[77.8,5],"ru-uk":[94,5],"ru-uz":[79.25,4],"tr-uz":[68,5],"uk-de":[70.6,5],"uk-en":[49,5],"uk-ru":[85.8,5],"uk-uz":[75.8,5],"uz-en":[87.8,5],"uz-ru":[72,4],"uz-tr":[84.25,4],"uz-uk":[58.8,5],"de-en":[94.6,5],"de-fa":[84.4,5],"de-tr":[89,5],"en-ar":[85,5],"en-de":[87.2,5],"en-es":[95.4,5],"en-fa":[96.6,5],"en-fr":[98,5],"en-id":[87.6,5],"en-ko":[97.2,5],"en-ru":[99.2,5],"en-tr":[93.4,5],"en-vi":[96.6,5],"en-zh":[85.4,5],"es-en":[83,5],"es-fr":[98.4,5],"es-ko":[95,5],"fa-ar":[85,5],"fa-de":[82,5],"fa-en":[90,5],"fr-en":[85,5],"fr-es":[87.6,5],"fr-id":[90,5],"id-en":[100,5],"id-fr":[91.4,5],"ko-ar":[82.6,5],"ko-en":[94,5],"ko-es":[82.2,5],"ko-zh":[83.2,5],"ru-en":[100,5],"ru-zh":[98.6,5],"tr-de":[67.5,4],"tr-en":[80,5],"tr-vi":[87.6,5],"vi-en":[82.6,5],"vi-tr":[91.6,5],"vi-zh":[73.6,5],"zh-ar":[90.6,5],"zh-en":[97,5],"zh-ko":[94.4,5],"zh-ru":[76,5],"zh-vi":[98,5]},"local":true,"rubric":{"accuracy":93.19,"naturalness":95.64,"register":98.8,"major_error":11.88,"calque":2.14}},"judge_wmt":{"cells":{"en-ar":[87.5,4],"en-de":[90,5],"en-es":[88.2,5],"en-fa":[91.8,5],"en-fr":[95.8,5],"en-id":[96,5],"en-ko":[92.2,5],"en-ru":[89.6,5],"en-tr":[96.4,5],"en-vi":[95,5],"en-zh":[94,5]},"value":92.5,"n":54,"matched":81.5925925925926,"baseline":{"en-ar":[69.75,4],"en-de":[87.2,5],"en-es":[85,5],"en-fa":[79.4,5],"en-fr":[85.2,5],"en-id":[88.2,5],"en-ko":[84.4,5],"en-ru":[55,5],"en-tr":[90.6,5],"en-vi":[83.6,5],"en-zh":[86.8,5]},"local":true,"rubric":{"accuracy":92.96,"naturalness":94.7,"register":97.59,"major_error":9.26,"calque":3.7}}},"cps":325.2,"mib":6962.58,"device":"RTX PRO 6000 · llama.cpp Q4_K_M · 10 warm requests, one at a time"},"hymt3_1p8b":{"label":"Hy-MT3 1.8B","panels":{"mx_flores":{"cells":{"am-en":[7.24336,200],"en-he":[2.50179,200],"en-hi":[3.03538,200],"en-it":[1.91409,200],"en-ja":[1.99047,200],"en-kk":[4.66961,200],"en-my":[3.06637,200],"en-pl":[2.37131,200],"en-pt":[1.6131,200],"en-sr":[2.58838,200],"en-th":[2.17145,200],"he-en":[2.87098,200],"hi-en":[2.70673,200],"it-en":[2.3643,200],"ja-en":[1.95876,200],"ka-en":[4.16396,200],"pl-en":[2.86134,200],"pt-en":[1.87363,200],"sr-en":[2.65531,200],"th-en":[1.95626,200],"az-kk":[5.76165,200],"hi-ur":[3.21842,200],"nl-sv":[3.02945,200],"pl-cs":[3.183,200],"pt-it":[2.23276,200],"sr-bg":[4.42044,200],"ar-en":[2.82895,200],"ar-fa":[2.7463,200],"ar-ko":[3.42441,200],"ar-zh":[3.23922,200],"de-uk":[2.67056,200],"en-uk":[2.11372,200],"en-uz":[4.80791,200],"ru-uk":[2.06091,200],"ru-uz":[5.20974,200],"tr-uz":[5.88916,200],"uk-de":[1.81896,200],"uk-en":[2.77452,200],"uk-ru":[2.56764,200],"uk-uz":[5.92085,200],"uz-en":[4.05813,200],"uz-ru":[3.95567,200],"uz-tr":[6.3064,200],"uz-uk":[3.97296,200],"de-en":[1.96935,200],"de-fa":[2.3766,200],"de-tr":[3.96728,200],"en-ar":[1.95462,200],"en-de":[0.90299,200],"en-es":[1.71552,200],"en-fa":[2.00219,200],"en-fr":[1.87825,200],"en-id":[1.49349,200],"en-ko":[2.04938,200],"en-ru":[2.00153,200],"en-tr":[3.08026,200],"en-vi":[1.64893,200],"en-zh":[1.7255,200],"es-en":[2.2905,200],"es-fr":[2.19365,200],"es-ko":[2.47874,200],"fa-ar":[3.00076,200],"fa-de":[1.92982,200],"fa-en":[2.68832,200],"fr-en":[2.1975,200],"fr-es":[2.07023,200],"fr-id":[2.10215,200],"id-en":[1.83725,200],"id-fr":[2.33463,200],"ko-ar":[3.11102,200],"ko-en":[2.28515,200],"ko-es":[2.82483,200],"ko-zh":[2.44676,200],"ru-en":[2.42898,200],"ru-zh":[2.37525,200],"tr-de":[1.40408,200],"tr-en":[2.28847,200],"tr-vi":[2.34191,200],"vi-en":[2.10083,200],"vi-tr":[4.49558,200],"vi-zh":[2.47233,200],"zh-ar":[2.11996,200],"zh-en":[1.59917,200],"zh-ko":[1.92677,200],"zh-ru":[2.07267,200],"zh-vi":[1.91071,200]},"value":2.7777004650027255,"n":17200,"local":true},"comet_flores":{"cells":{"am-en":[79.50895,200],"en-he":[87.62125,200],"en-hi":[81.14703,200],"en-it":[88.88322,200],"en-ja":[92.00689,200],"en-kk":[88.7411,200],"en-my":[89.73516,200],"en-pl":[89.37068,200],"en-pt":[90.4959,200],"en-sr":[87.91277,200],"en-th":[89.22102,200],"he-en":[86.97096,200],"hi-en":[89.18667,200],"it-en":[88.01444,200],"ja-en":[87.90524,200],"ka-en":[84.76006,200],"pl-en":[85.81828,200],"pt-en":[89.62222,200],"sr-en":[86.46214,200],"th-en":[87.46535,200],"az-kk":[84.54758,200],"hi-ur":[82.83524,200],"nl-sv":[85.567,200],"pl-cs":[89.6735,200],"pt-it":[87.95754,200],"sr-bg":[82.60329,200],"ar-en":[86.4345,200],"ar-fa":[83.41807,200],"ar-ko":[85.24838,200],"ar-zh":[85.29744,200],"de-uk":[87.81604,200],"en-uk":[89.52655,200],"en-uz":[87.88762,200],"ru-uk":[92.50024,200],"ru-uz":[84.83023,200],"tr-uz":[84.44532,200],"uk-de":[83.77546,200],"uk-en":[86.62635,200],"uk-ru":[91.92426,200],"uk-uz":[84.23472,200],"uz-en":[85.21287,200],"uz-ru":[84.74104,200],"uz-tr":[82.73461,200],"uz-uk":[85.36446,200],"de-en":[89.42,200],"de-fa":[84.8774,200],"de-tr":[87.01593,200],"en-ar":[87.37215,200],"en-de":[88.11452,200],"en-es":[87.41045,200],"en-fa":[88.25086,200],"en-fr":[87.81706,200],"en-id":[91.94786,200],"en-ko":[90.46992,200],"en-ru":[89.41029,200],"en-tr":[90.37884,200],"en-vi":[90.19084,200],"en-zh":[89.3429,200],"es-en":[87.2039,200],"es-fr":[85.30358,200],"es-ko":[87.59044,200],"fa-ar":[84.54306,200],"fa-de":[82.51176,200],"fa-en":[87.49671,200],"fr-en":[88.96567,200],"fr-es":[86.27314,200],"fr-id":[89.35587,200],"id-en":[89.21046,200],"id-fr":[85.73498,200],"ko-ar":[83.91804,200],"ko-en":[88.14889,200],"ko-es":[84.27391,200],"ko-zh":[86.90872,200],"ru-en":[86.78159,200],"ru-zh":[86.38898,200],"tr-de":[84.35125,200],"tr-en":[88.92879,200],"tr-vi":[87.62375,200],"vi-en":[87.52735,200],"vi-tr":[86.2122,200],"vi-zh":[87.4135,200],"zh-ar":[84.66501,200],"zh-en":[87.24186,200],"zh-ko":[88.69628,200],"zh-ru":[88.59712,200],"zh-vi":[88.57378,200]},"value":87.07571286822474,"n":17200,"local":true},"mx_wmt":{"cells":{"en-ar":[3.38674,200],"en-de":[1.58561,200],"en-es":[2.66903,200],"en-fa":[3.04328,200],"en-fr":[2.99758,200],"en-id":[2.83644,200],"en-ko":[2.66374,200],"en-ru":[3.34436,200],"en-tr":[4.62466,200],"en-vi":[2.35142,200],"en-zh":[2.42467,200]},"value":2.9025014634565873,"n":2200,"local":true},"judge_flores":{"cells":{"am-en":[62,5],"en-he":[83.8,5],"en-hi":[84.4,5],"en-it":[99.6,5],"en-ja":[96.6,5],"en-kk":[66,5],"en-my":[69.4,5],"en-pl":[82,5],"en-pt":[99.4,5],"en-sr":[74.6,5],"en-th":[97.6,5],"he-en":[90.2,5],"hi-en":[91,5],"it-en":[93,5],"ja-en":[97.2,5],"ka-en":[94,5],"pl-en":[99,5],"pt-en":[96.4,5],"sr-en":[98,5],"th-en":[96,5],"az-kk":[57.4,5],"hi-ur":[95.8,5],"nl-sv":[88,5],"pl-cs":[90.5,4],"pt-it":[88,5],"sr-bg":[53.75,4],"ar-en":[70,5],"ar-fa":[69,5],"ar-ko":[76,5],"ar-zh":[94.6,5],"de-uk":[93.25,4],"en-uk":[88.6,5],"en-uz":[75,5],"ru-uk":[99.6,5],"ru-uz":[78.75,4],"tr-uz":[51,5],"uk-de":[90.6,5],"uk-en":[88,5],"uk-ru":[82,5],"uk-uz":[73.8,5],"uz-en":[96.4,5],"uz-ru":[78.75,4],"uz-tr":[23.33333,3],"uz-uk":[44,5],"de-en":[99.4,5],"de-fa":[88.2,5],"de-tr":[98.6,5],"en-ar":[82,5],"en-de":[80.8,5],"en-es":[97.6,5],"en-fa":[90,5],"en-fr":[90,5],"en-id":[93,5],"en-ko":[87.6,5],"en-ru":[81.2,5],"en-tr":[88,5],"en-vi":[81,5],"en-zh":[91.6,5],"es-en":[97.8,5],"es-fr":[86,5],"es-ko":[94.2,5],"fa-ar":[80.4,5],"fa-de":[86.6,5],"fa-en":[92,5],"fr-en":[86.2,5],"fr-es":[95.2,5],"fr-id":[96.6,5],"id-en":[100,5],"id-fr":[98,5],"ko-ar":[79.8,5],"ko-en":[98,5],"ko-es":[90,5],"ko-zh":[82.4,5],"ru-en":[95.6,5],"ru-zh":[98,5],"tr-de":[65,4],"tr-en":[85.75,4],"tr-vi":[91.6,5],"vi-en":[88,5],"vi-tr":[86,5],"vi-zh":[98.6,5],"zh-ar":[93.2,5],"zh-en":[98.4,5],"zh-ko":[97,5],"zh-ru":[92.6,5],"zh-vi":[90,5]},"value":86.57719714964371,"n":421,"matched":79.03562945368171,"baseline":{"am-en":[50,5],"en-he":[57.6,5],"en-hi":[70,5],"en-it":[88,5],"en-ja":[68.8,5],"en-kk":[69,5],"en-my":[62,5],"en-pl":[51.6,5],"en-pt":[77,5],"en-sr":[56,5],"en-th":[89.6,5],"he-en":[61,5],"hi-en":[67,5],"it-en":[58,5],"ja-en":[84,5],"ka-en":[38,5],"pl-en":[77.8,5],"pt-en":[65,5],"sr-en":[54,5],"th-en":[66,5],"az-kk":[58.4,5],"hi-ur":[50,5],"nl-sv":[50,5],"pl-cs":[33.75,4],"pt-it":[64,5],"sr-bg":[72.5,4],"ar-en":[54,5],"ar-fa":[79.8,5],"ar-ko":[79.6,5],"ar-zh":[99.6,5],"de-uk":[93,4],"en-uk":[90.6,5],"en-uz":[77.8,5],"ru-uk":[94,5],"ru-uz":[79.25,4],"tr-uz":[68,5],"uk-de":[70.6,5],"uk-en":[49,5],"uk-ru":[85.8,5],"uk-uz":[75.8,5],"uz-en":[87.8,5],"uz-ru":[64.5,4],"uz-tr":[79,3],"uz-uk":[58.8,5],"de-en":[94.6,5],"de-fa":[84.4,5],"de-tr":[89,5],"en-ar":[85,5],"en-de":[87.2,5],"en-es":[95.4,5],"en-fa":[96.6,5],"en-fr":[98,5],"en-id":[87.6,5],"en-ko":[97.2,5],"en-ru":[99.2,5],"en-tr":[93.4,5],"en-vi":[96.6,5],"en-zh":[85.4,5],"es-en":[83,5],"es-fr":[98.4,5],"es-ko":[95,5],"fa-ar":[85,5],"fa-de":[82,5],"fa-en":[90,5],"fr-en":[85,5],"fr-es":[87.6,5],"fr-id":[90,5],"id-en":[100,5],"id-fr":[91.4,5],"ko-ar":[82.6,5],"ko-en":[94,5],"ko-es":[82.2,5],"ko-zh":[83.2,5],"ru-en":[100,5],"ru-zh":[98.6,5],"tr-de":[67.5,4],"tr-en":[82.5,4],"tr-vi":[87.6,5],"vi-en":[82.6,5],"vi-tr":[91.6,5],"vi-zh":[73.6,5],"zh-ar":[90.6,5],"zh-en":[97,5],"zh-ko":[94.4,5],"zh-ru":[76,5],"zh-vi":[98,5]},"local":true,"rubric":{"accuracy":87.04,"naturalness":88.48,"register":95.81,"major_error":23.52,"calque":11.4}},"judge_wmt":{"cells":{"en-ar":[75,4],"en-de":[81.8,5],"en-es":[83,5],"en-fa":[91.6,5],"en-fr":[96.4,5],"en-id":[91,5],"en-ko":[88.4,5],"en-ru":[86.6,5],"en-tr":[90.4,5],"en-vi":[92.6,5],"en-zh":[97.6,5]},"value":88.83333333333333,"n":54,"matched":81.5925925925926,"baseline":{"en-ar":[69.75,4],"en-de":[87.2,5],"en-es":[85,5],"en-fa":[79.4,5],"en-fr":[85.2,5],"en-id":[88.2,5],"en-ko":[84.4,5],"en-ru":[55,5],"en-tr":[90.6,5],"en-vi":[83.6,5],"en-zh":[86.8,5]},"local":true,"rubric":{"accuracy":90.98,"naturalness":88.39,"register":94.44,"major_error":27.78,"calque":12.96}},"comet_wmt":{"cells":{"en-ar":[82.5899,200],"en-de":[83.66005,200],"en-es":[85.44484,200],"en-fa":[85.83766,200],"en-fr":[83.46996,200],"en-id":[88.68417,200],"en-ko":[89.48234,200],"en-ru":[85.74206,200],"en-tr":[88.01718,200],"en-vi":[87.5346,200],"en-zh":[86.81296,200]},"value":86.11597410202026,"n":2200,"local":true}},"cps":675.4,"mib":1285.97,"device":"RTX PRO 6000 · llama.cpp Q4_K_M · 10 warm requests, one at a time"},"hymt3_7b":{"label":"Hy-MT3 7B","panels":{"mx_flores":{"cells":{"am-en":[4.4029,200],"en-he":[1.72446,200],"en-hi":[2.62432,200],"en-it":[1.63478,200],"en-ja":[1.90818,200],"en-kk":[2.59015,200],"en-my":[2.17941,200],"en-pl":[1.91916,200],"en-pt":[1.39037,200],"en-sr":[1.75177,200],"en-th":[1.94362,200],"he-en":[2.02604,200],"hi-en":[2.31019,200],"it-en":[2.10545,200],"ja-en":[1.76229,200],"ka-en":[2.94604,200],"pl-en":[3.81242,200],"pt-en":[1.84722,200],"sr-en":[2.21437,200],"th-en":[1.59374,200],"az-kk":[4.11346,200],"hi-ur":[2.71467,200],"nl-sv":[2.1253,200],"pl-cs":[2.57692,200],"pt-it":[1.83729,200],"sr-bg":[2.2591,200],"ar-en":[2.24068,200],"ar-fa":[1.80761,200],"ar-ko":[2.69489,200],"ar-zh":[2.90299,200],"de-uk":[2.04975,200],"en-uk":[1.61635,200],"en-uz":[2.64809,200],"ru-uk":[1.71036,200],"ru-uz":[2.9275,200],"tr-uz":[3.41619,200],"uk-de":[5.12271,200],"uk-en":[2.38159,200],"uk-ru":[2.2347,200],"uk-uz":[3.46233,200],"uz-en":[3.3241,200],"uz-ru":[2.43809,200],"uz-tr":[4.7054,200],"uz-uk":[2.62582,200],"de-en":[1.81422,200],"de-fa":[1.93005,200],"de-tr":[3.6444,200],"en-ar":[1.59251,200],"en-de":[0.77987,200],"en-es":[1.59676,200],"en-fa":[1.67997,200],"en-fr":[1.58722,200],"en-id":[1.45354,200],"en-ko":[1.68887,200],"en-ru":[1.50449,200],"en-tr":[2.63789,200],"en-vi":[1.6369,200],"en-zh":[1.54738,200],"es-en":[2.24964,200],"es-fr":[1.96547,200],"es-ko":[2.21811,200],"fa-ar":[2.21826,200],"fa-de":[1.48905,200],"fa-en":[4.26015,200],"fr-en":[2.09218,200],"fr-es":[2.05423,200],"fr-id":[2.02697,200],"id-en":[1.61499,200],"id-fr":[2.00654,200],"ko-ar":[2.36486,200],"ko-en":[1.98263,200],"ko-es":[2.1565,200],"ko-zh":[2.17318,200],"ru-en":[2.22655,200],"ru-zh":[2.17476,200],"tr-de":[1.17226,200],"tr-en":[1.9443,200],"tr-vi":[1.905,200],"vi-en":[1.7901,200],"vi-tr":[3.68635,200],"vi-zh":[2.34443,200],"zh-ar":[1.81425,200],"zh-en":[1.50226,200],"zh-ko":[1.7892,200],"zh-ru":[1.63517,200],"zh-vi":[1.70881,200]},"value":2.259105701890103,"n":17200,"local":true},"comet_flores":{"cells":{"am-en":[85.01532,200],"en-he":[89.68783,200],"en-hi":[82.76657,200],"en-it":[89.72882,200],"en-ja":[92.48197,200],"en-kk":[91.48079,200],"en-my":[90.79039,200],"en-pl":[90.52507,200],"en-pt":[90.67279,200],"en-sr":[90.45927,200],"en-th":[89.87315,200],"he-en":[88.48662,200],"hi-en":[89.94049,200],"it-en":[88.34172,200],"ja-en":[88.43697,200],"ka-en":[86.93001,200],"pl-en":[84.38753,200],"pt-en":[89.89285,200],"sr-en":[87.51392,200],"th-en":[88.37685,200],"az-kk":[87.59805,200],"hi-ur":[84.12235,200],"nl-sv":[87.95638,200],"pl-cs":[91.0531,200],"pt-it":[88.86004,200],"sr-bg":[90.33945,200],"ar-en":[87.76223,200],"ar-fa":[87.04858,200],"ar-ko":[86.87035,200],"ar-zh":[86.81043,200],"de-uk":[89.81083,200],"en-uk":[91.26531,200],"en-uz":[91.0006,200],"ru-uk":[92.92084,200],"ru-uz":[88.03215,200],"tr-uz":[88.62521,200],"uk-de":[71.47214,200],"uk-en":[87.56179,200],"uk-ru":[92.53476,200],"uk-uz":[87.96517,200],"uz-en":[85.42191,200],"uz-ru":[88.37064,200],"uz-tr":[86.08361,200],"uz-uk":[88.67017,200],"de-en":[89.86479,200],"de-fa":[86.03619,200],"de-tr":[87.83686,200],"en-ar":[88.57982,200],"en-de":[88.96339,200],"en-es":[87.69185,200],"en-fa":[88.92323,200],"en-fr":[89.09894,200],"en-id":[92.21447,200],"en-ko":[91.14521,200],"en-ru":[90.50539,200],"en-tr":[91.11841,200],"en-vi":[90.54681,200],"en-zh":[89.88181,200],"es-en":[87.5427,200],"es-fr":[86.43958,200],"es-ko":[88.19672,200],"fa-ar":[86.83421,200],"fa-de":[84.50382,200],"fa-en":[80.9401,200],"fr-en":[89.30162,200],"fr-es":[86.42854,200],"fr-id":[89.74425,200],"id-en":[89.86797,200],"id-fr":[86.8531,200],"ko-ar":[85.77133,200],"ko-en":[88.94542,200],"ko-es":[85.59497,200],"ko-zh":[87.82148,200],"ru-en":[87.49564,200],"ru-zh":[87.35047,200],"tr-de":[85.78635,200],"tr-en":[89.80577,200],"tr-vi":[88.78722,200],"vi-en":[88.41298,200],"vi-tr":[87.69192,200],"vi-zh":[88.40702,200],"zh-ar":[85.33169,200],"zh-en":[87.71636,200],"zh-ko":[89.03151,200],"zh-ru":[89.81969,200],"zh-vi":[89.16308,200]},"value":88.20857823726743,"n":17200,"local":true},"mx_wmt":{"cells":{"en-ar":[3.12027,200],"en-de":[1.44527,200],"en-es":[2.41215,200],"en-fa":[2.48521,200],"en-fr":[2.7038,200],"en-id":[2.73376,200],"en-ko":[2.63157,200],"en-ru":[2.83575,200],"en-tr":[4.03183,200],"en-vi":[2.32558,200],"en-zh":[2.33674,200]},"value":2.6419944208318538,"n":2200,"local":true},"judge_flores":{"cells":{"am-en":[82.6,5],"en-he":[94,5],"en-hi":[95.6,5],"en-it":[99.6,5],"en-ja":[94.6,5],"en-kk":[98,5],"en-my":[98.6,5],"en-pl":[99.6,5],"en-pt":[99.6,5],"en-sr":[99,5],"en-th":[98,5],"he-en":[100,5],"hi-en":[97.6,5],"it-en":[100,5],"ja-en":[99,5],"ka-en":[100,5],"pl-en":[99.6,5],"pt-en":[98.4,5],"sr-en":[96.6,5],"th-en":[100,5],"az-kk":[91,5],"hi-ur":[98,5],"nl-sv":[89,5],"pl-cs":[100,4],"pt-it":[97,5],"sr-bg":[100,3],"ar-en":[100,5],"ar-fa":[98,5],"ar-ko":[96,5],"ar-zh":[99,5],"de-uk":[98.6,5],"en-uk":[97.6,5],"en-uz":[97.2,5],"ru-uk":[97.4,5],"ru-uz":[89.25,4],"tr-uz":[95,5],"uk-de":[58,5],"uk-en":[100,5],"uk-ru":[100,5],"uk-uz":[97,5],"uz-en":[99.6,5],"uz-ru":[96.2,5],"uz-tr":[86.25,4],"uz-uk":[96.4,5],"de-en":[99.2,5],"de-fa":[98.6,5],"de-tr":[90.4,5],"en-ar":[93,5],"en-de":[98,5],"en-es":[98.4,5],"en-fa":[86,5],"en-fr":[96.6,5],"en-id":[99,5],"en-ko":[98,5],"en-ru":[99,5],"en-tr":[99.6,5],"en-vi":[99.6,5],"en-zh":[98,5],"es-en":[96,5],"es-fr":[99.6,5],"es-ko":[100,5],"fa-ar":[95,5],"fa-de":[99,5],"fa-en":[79.6,5],"fr-en":[99.6,5],"fr-es":[97.6,5],"fr-id":[98.2,5],"id-en":[100,5],"id-fr":[97.6,5],"ko-ar":[94.4,5],"ko-en":[99,5],"ko-es":[95.6,5],"ko-zh":[97,5],"ru-en":[99.6,5],"ru-zh":[100,5],"tr-de":[88.75,4],"tr-en":[100,5],"tr-vi":[98.4,5],"vi-en":[99,5],"vi-tr":[100,5],"vi-zh":[99.2,5],"zh-ar":[94.6,5],"zh-en":[97.6,5],"zh-ko":[98.6,5],"zh-ru":[87,5],"zh-vi":[99.8,5]},"value":96.44103773584905,"n":424,"matched":79.20754716981132,"baseline":{"am-en":[50,5],"en-he":[57.6,5],"en-hi":[70,5],"en-it":[88,5],"en-ja":[68.8,5],"en-kk":[69,5],"en-my":[62,5],"en-pl":[51.6,5],"en-pt":[77,5],"en-sr":[56,5],"en-th":[89.6,5],"he-en":[61,5],"hi-en":[67,5],"it-en":[58,5],"ja-en":[84,5],"ka-en":[38,5],"pl-en":[77.8,5],"pt-en":[65,5],"sr-en":[54,5],"th-en":[66,5],"az-kk":[58.4,5],"hi-ur":[50,5],"nl-sv":[50,5],"pl-cs":[33.75,4],"pt-it":[64,5],"sr-bg":[86.66667,3],"ar-en":[54,5],"ar-fa":[79.8,5],"ar-ko":[79.6,5],"ar-zh":[99.6,5],"de-uk":[94.4,5],"en-uk":[90.6,5],"en-uz":[77.8,5],"ru-uk":[94,5],"ru-uz":[79.25,4],"tr-uz":[68,5],"uk-de":[70.6,5],"uk-en":[49,5],"uk-ru":[85.8,5],"uk-uz":[75.8,5],"uz-en":[87.8,5],"uz-ru":[65.6,5],"uz-tr":[84.25,4],"uz-uk":[58.8,5],"de-en":[94.6,5],"de-fa":[84.4,5],"de-tr":[89,5],"en-ar":[85,5],"en-de":[87.2,5],"en-es":[95.4,5],"en-fa":[96.6,5],"en-fr":[98,5],"en-id":[87.6,5],"en-ko":[97.2,5],"en-ru":[99.2,5],"en-tr":[93.4,5],"en-vi":[96.6,5],"en-zh":[85.4,5],"es-en":[83,5],"es-fr":[98.4,5],"es-ko":[95,5],"fa-ar":[85,5],"fa-de":[82,5],"fa-en":[90,5],"fr-en":[85,5],"fr-es":[87.6,5],"fr-id":[90,5],"id-en":[100,5],"id-fr":[91.4,5],"ko-ar":[82.6,5],"ko-en":[94,5],"ko-es":[82.2,5],"ko-zh":[83.2,5],"ru-en":[100,5],"ru-zh":[98.6,5],"tr-de":[67.5,4],"tr-en":[80,5],"tr-vi":[87.6,5],"vi-en":[82.6,5],"vi-tr":[91.6,5],"vi-zh":[73.6,5],"zh-ar":[90.6,5],"zh-en":[97,5],"zh-ko":[94.4,5],"zh-ru":[76,5],"zh-vi":[98,5]},"local":true,"rubric":{"accuracy":97.35,"naturalness":96.22,"register":98.81,"major_error":5.19,"calque":4.25}},"judge_wmt":{"cells":{"en-ar":[96.25,4],"en-de":[86.4,5],"en-es":[84.6,5],"en-fa":[97.6,5],"en-fr":[98.6,5],"en-id":[92.4,5],"en-ko":[97.8,5],"en-ru":[98.8,5],"en-tr":[95.4,5],"en-vi":[98.6,5],"en-zh":[100,5]},"value":95.11111111111111,"n":54,"matched":81.5925925925926,"baseline":{"en-ar":[69.75,4],"en-de":[87.2,5],"en-es":[85,5],"en-fa":[79.4,5],"en-fr":[85.2,5],"en-id":[88.2,5],"en-ko":[84.4,5],"en-ru":[55,5],"en-tr":[90.6,5],"en-vi":[83.6,5],"en-zh":[86.8,5]},"local":true,"rubric":{"accuracy":97.3,"naturalness":94.85,"register":96.76,"major_error":5.56,"calque":5.56}},"comet_wmt":{"cells":{"en-ar":[83.19491,200],"en-de":[84.41727,200],"en-es":[86.12644,200],"en-fa":[87.36798,200],"en-fr":[84.9119,200],"en-id":[88.63768,200],"en-ko":[89.68512,200],"en-ru":[86.86401,200],"en-tr":[88.90761,200],"en-vi":[88.11569,200],"en-zh":[87.15836,200]},"value":86.8533620262146,"n":2200,"local":true}},"cps":269.6,"mib":4907.16,"device":"RTX PRO 6000 · llama.cpp Q4_K_M · 10 warm requests, one at a time"},"hymt3_30b":{"label":"Hy-MT3 30B","panels":{"mx_flores":{"cells":{"am-en":[3.81633,200],"en-he":[1.72809,200],"en-hi":[2.66277,200],"en-it":[1.56192,200],"en-ja":[1.87699,200],"en-kk":[2.46603,200],"en-my":[2.25888,200],"en-pl":[1.76208,200],"en-pt":[1.39785,200],"en-sr":[1.61987,200],"en-th":[1.94246,200],"he-en":[1.8998,200],"hi-en":[2.27551,200],"it-en":[2.0951,200],"ja-en":[1.62482,200],"ka-en":[2.81239,200],"pl-en":[2.49633,200],"pt-en":[1.79029,200],"sr-en":[2.06507,200],"th-en":[1.53899,200],"az-kk":[3.63764,200],"hi-ur":[2.88139,200],"nl-sv":[1.89494,200],"pl-cs":[2.32987,200],"pt-it":[1.85224,200],"sr-bg":[2.18855,200],"ar-en":[2.10631,200],"ar-fa":[2.06992,200],"ar-ko":[2.63485,200],"ar-zh":[2.77799,200],"de-uk":[1.98286,200],"en-uk":[1.73806,200],"en-uz":[2.57685,200],"ru-uk":[1.68349,200],"ru-uz":[2.72272,200],"tr-uz":[3.27418,200],"uk-de":[1.48574,200],"uk-en":[2.2462,200],"uk-ru":[2.13358,200],"uk-uz":[3.3927,200],"uz-en":[2.63999,200],"uz-ru":[2.27604,200],"uz-tr":[4.24018,200],"uz-uk":[2.5918,200],"de-en":[1.82337,200],"de-fa":[1.84936,200],"de-tr":[3.41453,200],"en-ar":[1.55315,200],"en-de":[0.79912,200],"en-es":[1.52326,200],"en-fa":[1.58623,200],"en-fr":[1.5326,200],"en-id":[1.47522,200],"en-ko":[1.67469,200],"en-ru":[1.54992,200],"en-tr":[2.45956,200],"en-vi":[1.68711,200],"en-zh":[1.5025,200],"es-en":[2.19362,200],"es-fr":[1.86235,200],"es-ko":[2.1884,200],"fa-ar":[2.25483,200],"fa-de":[1.33481,200],"fa-en":[2.03553,200],"fr-en":[1.94166,200],"fr-es":[1.92777,200],"fr-id":[1.9594,200],"id-en":[1.60913,200],"id-fr":[1.92297,200],"ko-ar":[2.55031,200],"ko-en":[1.89531,200],"ko-es":[2.15093,200],"ko-zh":[2.09723,200],"ru-en":[2.15072,200],"ru-zh":[2.04355,200],"tr-de":[1.15106,200],"tr-en":[1.91432,200],"tr-vi":[2.07459,200],"vi-en":[1.85184,200],"vi-tr":[3.57664,200],"vi-zh":[2.14225,200],"zh-ar":[1.80805,200],"zh-en":[1.38285,200],"zh-ko":[1.78019,200],"zh-ru":[1.5557,200],"zh-vi":[1.56945,200]},"value":2.0977409673291585,"n":17200,"local":true},"comet_flores":{"cells":{"am-en":[86.53755,200],"en-he":[89.54247,200],"en-hi":[82.5002,200],"en-it":[90.06514,200],"en-ja":[92.54555,200],"en-kk":[91.84846,200],"en-my":[90.50105,200],"en-pl":[90.86287,200],"en-pt":[90.37924,200],"en-sr":[90.61521,200],"en-th":[90.02877,200],"he-en":[88.94088,200],"hi-en":[89.98796,200],"it-en":[88.51571,200],"ja-en":[88.72813,200],"ka-en":[87.28422,200],"pl-en":[86.98381,200],"pt-en":[90.14223,200],"sr-en":[88.15127,200],"th-en":[88.50329,200],"az-kk":[88.38981,200],"hi-ur":[83.74039,200],"nl-sv":[88.44772,200],"pl-cs":[91.26301,200],"pt-it":[89.02652,200],"sr-bg":[90.64733,200],"ar-en":[87.96717,200],"ar-fa":[86.4537,200],"ar-ko":[87.11266,200],"ar-zh":[87.01349,200],"de-uk":[90.01364,200],"en-uk":[90.87498,200],"en-uz":[91.06363,200],"ru-uk":[93.04956,200],"ru-uz":[88.63891,200],"tr-uz":[89.29671,200],"uk-de":[85.5173,200],"uk-en":[87.83933,200],"uk-ru":[92.62025,200],"uk-uz":[88.39247,200],"uz-en":[88.1253,200],"uz-ru":[88.72585,200],"uz-tr":[87.05559,200],"uz-uk":[88.90653,200],"de-en":[89.85823,200],"de-fa":[86.04124,200],"de-tr":[87.86358,200],"en-ar":[88.38513,200],"en-de":[88.94117,200],"en-es":[87.80143,200],"en-fa":[89.08274,200],"en-fr":[88.84589,200],"en-id":[92.17759,200],"en-ko":[91.13842,200],"en-ru":[90.45646,200],"en-tr":[91.22575,200],"en-vi":[90.40494,200],"en-zh":[89.9397,200],"es-en":[87.83194,200],"es-fr":[86.55224,200],"es-ko":[88.1475,200],"fa-ar":[86.574,200],"fa-de":[85.13264,200],"fa-en":[88.71496,200],"fr-en":[89.60402,200],"fr-es":[86.5007,200],"fr-id":[89.66356,200],"id-en":[89.82368,200],"id-fr":[87.33342,200],"ko-ar":[85.40345,200],"ko-en":[89.10785,200],"ko-es":[85.57527,200],"ko-zh":[88.21675,200],"ru-en":[87.50948,200],"ru-zh":[87.67637,200],"tr-de":[86.30789,200],"tr-en":[89.88456,200],"tr-vi":[88.61549,200],"vi-en":[88.50592,200],"vi-tr":[87.8506,200],"vi-zh":[88.63377,200],"zh-ar":[85.56714,200],"zh-en":[88.00208,200],"zh-ko":[89.09005,200],"zh-ru":[89.83268,200],"zh-vi":[89.26344,200]},"value":88.67359976812851,"n":17200,"local":true},"mx_wmt":{"cells":{"en-ar":[3.10197,200],"en-de":[1.30971,200],"en-es":[2.25998,200],"en-fa":[2.42698,200],"en-fr":[2.64263,200],"en-id":[2.72732,200],"en-ko":[2.499,200],"en-ru":[2.63641,200],"en-tr":[3.97928,200],"en-vi":[2.38988,200],"en-zh":[2.26522,200]},"value":2.5671247725053266,"n":2200,"local":true},"judge_flores":{"cells":{"am-en":[96,5],"en-he":[93,5],"en-hi":[96.2,5],"en-it":[100,5],"en-ja":[97.4,5],"en-kk":[88.4,5],"en-my":[85.6,5],"en-pl":[98.4,5],"en-pt":[98.25,4],"en-sr":[98,5],"en-th":[99.6,5],"he-en":[100,5],"hi-en":[99.6,5],"it-en":[100,5],"ja-en":[99,5],"ka-en":[97,5],"pl-en":[100,5],"pt-en":[100,5],"sr-en":[99.6,5],"th-en":[100,5],"az-kk":[84,5],"hi-ur":[87.6,5],"nl-sv":[91.6,5],"pl-cs":[100,4],"pt-it":[99.6,5],"sr-bg":[100,4],"ar-en":[100,5],"ar-fa":[89.8,5],"ar-ko":[84.2,5],"ar-zh":[99.6,5],"de-uk":[98.2,5],"en-uk":[96.8,5],"en-uz":[91.2,5],"ru-uk":[99.6,5],"ru-uz":[96.5,4],"tr-uz":[90.8,5],"uk-de":[98,5],"uk-en":[100,5],"uk-ru":[100,5],"uk-uz":[94.6,5],"uz-en":[95.6,5],"uz-ru":[99.6,5],"uz-tr":[96,4],"uz-uk":[98.6,5],"de-en":[100,5],"de-fa":[98.6,5],"de-tr":[95,5],"en-ar":[100,5],"en-de":[87.6,5],"en-es":[100,5],"en-fa":[98,5],"en-fr":[96.4,5],"en-id":[98.6,5],"en-ko":[100,5],"en-ru":[99.6,5],"en-tr":[96,5],"en-vi":[97.6,5],"en-zh":[97.4,5],"es-en":[96.4,5],"es-fr":[99,5],"es-ko":[98.2,5],"fa-ar":[89.6,5],"fa-de":[99,5],"fa-en":[99,5],"fr-en":[99.6,5],"fr-es":[97.6,5],"fr-id":[98.6,5],"id-en":[100,5],"id-fr":[100,5],"ko-ar":[99,5],"ko-en":[100,5],"ko-es":[97.2,5],"ko-zh":[98,5],"ru-en":[96,5],"ru-zh":[99.2,5],"tr-de":[85,4],"tr-en":[100,5],"tr-vi":[96.4,5],"vi-en":[99.6,5],"vi-tr":[99.6,5],"vi-zh":[99.2,5],"zh-ar":[98,5],"zh-en":[99,5],"zh-ko":[100,5],"zh-ru":[98.6,5],"zh-vi":[100,5]},"value":97.04481132075472,"n":424,"matched":79.17216981132076,"baseline":{"am-en":[50,5],"en-he":[57.6,5],"en-hi":[70,5],"en-it":[88,5],"en-ja":[68.8,5],"en-kk":[69,5],"en-my":[62,5],"en-pl":[51.6,5],"en-pt":[85,4],"en-sr":[56,5],"en-th":[89.6,5],"he-en":[61,5],"hi-en":[67,5],"it-en":[58,5],"ja-en":[84,5],"ka-en":[38,5],"pl-en":[77.8,5],"pt-en":[65,5],"sr-en":[54,5],"th-en":[66,5],"az-kk":[58.4,5],"hi-ur":[50,5],"nl-sv":[50,5],"pl-cs":[33.75,4],"pt-it":[64,5],"sr-bg":[72.5,4],"ar-en":[54,5],"ar-fa":[79.8,5],"ar-ko":[79.6,5],"ar-zh":[99.6,5],"de-uk":[94.4,5],"en-uk":[90.6,5],"en-uz":[77.8,5],"ru-uk":[94,5],"ru-uz":[79.25,4],"tr-uz":[68,5],"uk-de":[70.6,5],"uk-en":[49,5],"uk-ru":[85.8,5],"uk-uz":[75.8,5],"uz-en":[87.8,5],"uz-ru":[65.6,5],"uz-tr":[84.25,4],"uz-uk":[58.8,5],"de-en":[94.6,5],"de-fa":[84.4,5],"de-tr":[89,5],"en-ar":[85,5],"en-de":[87.2,5],"en-es":[95.4,5],"en-fa":[96.6,5],"en-fr":[98,5],"en-id":[87.6,5],"en-ko":[97.2,5],"en-ru":[99.2,5],"en-tr":[93.4,5],"en-vi":[96.6,5],"en-zh":[85.4,5],"es-en":[83,5],"es-fr":[98.4,5],"es-ko":[95,5],"fa-ar":[85,5],"fa-de":[82,5],"fa-en":[90,5],"fr-en":[85,5],"fr-es":[87.6,5],"fr-id":[90,5],"id-en":[100,5],"id-fr":[91.4,5],"ko-ar":[82.6,5],"ko-en":[94,5],"ko-es":[82.2,5],"ko-zh":[83.2,5],"ru-en":[100,5],"ru-zh":[98.6,5],"tr-de":[67.5,4],"tr-en":[80,5],"tr-vi":[87.6,5],"vi-en":[82.6,5],"vi-tr":[91.6,5],"vi-zh":[73.6,5],"zh-ar":[90.6,5],"zh-en":[97,5],"zh-ko":[94.4,5],"zh-ru":[76,5],"zh-vi":[98,5]},"local":true,"rubric":{"accuracy":97.89,"naturalness":96.66,"register":99.25,"major_error":4.25,"calque":3.07}},"judge_wmt":{"cells":{"en-ar":[80,4],"en-de":[95.6,5],"en-es":[93.6,5],"en-fa":[99,5],"en-fr":[98.4,5],"en-id":[89.8,5],"en-ko":[98.4,5],"en-ru":[95.4,5],"en-tr":[96.4,5],"en-vi":[99.6,5],"en-zh":[99.6,5]},"value":95.35185185185185,"n":54,"matched":81.5925925925926,"baseline":{"en-ar":[69.75,4],"en-de":[87.2,5],"en-es":[85,5],"en-fa":[79.4,5],"en-fr":[85.2,5],"en-id":[88.2,5],"en-ko":[84.4,5],"en-ru":[55,5],"en-tr":[90.6,5],"en-vi":[83.6,5],"en-zh":[86.8,5]},"local":true,"rubric":{"accuracy":97.19,"naturalness":95.33,"register":95.28,"major_error":5.56,"calque":1.85}},"comet_wmt":{"cells":{"en-ar":[83.22374,200],"en-de":[85.31515,200],"en-es":[86.03975,200],"en-fa":[87.176,200],"en-fr":[85.04759,200],"en-id":[88.49851,200],"en-ko":[89.89777,200],"en-ru":[87.19801,200],"en-tr":[89.02787,200],"en-vi":[87.96146,200],"en-zh":[87.15271,200]},"value":86.95805111451583,"n":2200,"local":true}},"cps":390.9,"mib":18599.22,"device":"RTX PRO 6000 · llama.cpp Q4_K_M · 10 warm requests, one at a time"}},"sizes":{"is_in":7007167,"jv_out":7398668,"es":3374850,"ca_in":7015160,"ur_in":7011668,"tk_out":7392316,"si_out":7396488,"yue_in":6975699,"ar":3380796,"ro":3383101,"it_in":7019381,"so":3379146,"th_in":7017665,"ko_out":7397950,"cy_in":6991859,"so_in":6988760,"pa_out":7437529,"gl_in":7003343,"af":3378230,"kn_out":7398539,"uk_in":7006911,"az":3396273,"uk_out":7438969,"mt":3383308,"de_in":7011897,"ky_out":7398709,"af_in":7003444,"no_out":7458621,"fi_in":7011030,"be_in":7012569,"te":3405337,"el_in":7019115,"is":3386910,"am_in":7004920,"kk":3404135,"sq_in":7005426,"hr":3382127,"mt_out":7460085,"mn_in":6980201,"ne_in":6997796,"fa":3387800,"kk_out":7400285,"en_out":7479382,"lv_in":6991830,"kn_in":6993443,"bn_in":7002511,"tg_in":7012117,"ml_out":7398829,"hy_out":7440826,"vi_out":7433852,"he_in":7016354,"km_in":7005980,"ca":3379207,"pl":3386460,"ps":3389734,"as_out":7397627,"or_out":7396038,"de_out":7466410,"en":3379341,"et":3384703,"tg_out":7401382,"mr":3401585,"ms_in":7012281,"ru_out":7472329,"ur":3383618,"bs":3387367,"es_in":7002879,"mk_in":7001455,"ps_out":7436460,"nl_out":7460399,"ar_in":7006533,"kk_in":7006090,"tg":3395179,"hy_in":6992563,"lo_out":7429619,"tt_in":7001421,"my_out":7442684,"sr_in":7018944,"id_out":7401209,"tk_in":6994813,"gu_in":6988932,"da_out":7458005,"or":3410192,"hr_out":7440552,"hy":3405815,"pl_out":7443220,"zh":3374439,"da":3382438,"si":3400159,"fa_in":6999241,"fi_out":7457436,"is_out":7455732,"ps_in":7001597,"pt_out":7459085,"yue_out":7418168,"et_out":7453188,"mn":3391663,"hi_in":7006245,"lv":3386453,"lt":3385021,"sr":3392950,"bs_out":7440872,"es_out":7455445,"ba_in":6998651,"ml":3395453,"mn_out":7438093,"th":3412928,"ne_out":7435864,"te_in":6998664,"ja_out":7403329,"sv_in":7013392,"lt_in":7009186,"bs_in":7009348,"bg":3399875,"gu_out":7436269,"cs_in":7015393,"ku_in":6996873,"am":3388488,"et_in":7004381,"bg_out":7441896,"ml_in":6999399,"el_out":7450839,"jv_in":6999443,"ta_out":7401013,"ba_out":7395407,"ru_in":7020295,"tk":3380901,"sv":3386586,"pt_in":7018898,"tl_out":7400382,"uz_out":7408141,"cy":3378920,"si_in":6970604,"fr":3375121,"tl_in":7002192,"zh_in":7000540,"sv_out":7459740,"tr":3386264,"sk":3385979,"ro_out":7449489,"ru":3397292,"ta":3396960,"bg_in":7016825,"ur_out":7440682,"ka_in":6993384,"bn":3404511,"ms":3374283,"as_in":6992767,"sl_out":7438624,"ja":3390188,"vi_in":6990790,"el":3399769,"af_out":7457792,"mr_in":6991631,"sr_out":7443071,"sq":3382852,"ka":3402812,"pa_in":6986550,"ky_in":7010168,"pa":3388779,"mr_out":7438991,"jv":3369059,"sk_in":7013771,"it_out":7459229,"uz_in":7009632,"fr_in":7010033,"core":25417297,"he":3377565,"uz":3391899,"lt_out":7440323,"th_out":7439551,"az_in":7009167,"ms_out":7399537,"fr_out":7451543,"ne":3403907,"fa_out":7398815,"be":3406675,"hu":3393430,"vi":3367444,"az_out":7399683,"sl":3380524,"ko_in":6992363,"tt":3396973,"be_out":7441474,"so_out":7456041,"gl":3377528,"cy_out":7419051,"gl_out":7451432,"te_out":7398404,"hi_out":7438581,"kn":3396591,"no":3380034,"ka_out":7437504,"ro_in":7017321,"it":3382260,"hu_in":7015104,"lo_in":6996360,"hi":3403029,"nl_in":7014683,"or_in":6990995,"km":3419899,"en_in":7045355,"pt":3380506,"da_in":7010287,"zh_out":7427980,"hr_in":7006960,"mk_out":7437898,"ku_out":7399638,"uk":3388325,"tr_out":7404933,"ta_in":6996051,"ko":3385690,"ba":3404025,"as":3391238,"fi":3385707,"tt_out":7395558,"sl_in":7000951,"sk_out":7441522,"ku":3394550,"no_in":7010545,"he_out":7461136,"my":3334082,"pl_in":7015779,"id":3374128,"yue":3371774,"tl":3377164,"km_out":7436735,"lv_out":7439114,"sq_out":7435064,"ky":3408270,"am_out":7455979,"gu":3392050,"mk":3401900,"mt_in":7009613,"ca_out":7456974,"hu_out":7460499,"cs":3387294,"nl":3381864,"tr_in":6998549,"bn_out":7400232,"cs_out":7442849,"de":3385888,"lo":3415249,"my_in":7013414,"id_in":7006154,"ja_in":7017503,"ar_out":7461547}};
+
+</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const {models,langs,sizes}=report;
+const ids=Object.keys(models), languages=Object.keys(langs);
+const datasets={shared:'Shared FLORES',out:'FLORES · From English',into:'FLORES · Into English',direct:'FLORES · Non-English',flores:'FLORES-200',wmt:'WMT24++'};
+const links={
+  tiny:'https://github.com/dkaraush/tinytranslate',
+  mlkit:'https://developers.google.com/ml-kit/language/translation',
+  apple:'https://developer.apple.com/documentation/translation',
+  bergamot:'https://github.com/mozilla/translations',
+  tg4b:'https://huggingface.co/google/translategemma-4b-it',
+  tg12b:'https://huggingface.co/google/translategemma-12b-it',
+  hymt3_1p8b:'https://huggingface.co/tencent/Hy-MT3-1.8B',
+  hymt3_7b:'https://huggingface.co/tencent/Hy-MT3-7B',
+  hymt3_30b:'https://huggingface.co/tencent/Hy-MT3-30B-A3B',
+};
+let metric='mx', coverage='common', cache={};
+const digits=m=>m==='mx'?3:2;
+const number=(n,m=metric)=>n.toFixed(digits(m));
+const signed=(n,m)=>(n>0?'+':'')+number(n,m);
+const average=cells=>{
+  let sum=0,n=0;
+  for(const [v,count] of Object.values(cells)){sum+=v*count;n+=count}
+  return n?{cells,value:sum/n,n}:null;
+};
+function columns(){
+  cache={};
+  for(const suite of ["flores","wmt"]){
+    const list=ids.map(k=>models[k].panels[metric+'_'+suite]);
+    const available=list.filter(x=>x && Object.keys(x.cells).length);
+    const shared=Object.keys(available[0]?.cells||{}).filter(p=>available.every(a=>a.cells[p]));
+    ids.forEach((k,i)=>{
+      const raw=list[i];
+      cache[k+'_'+suite]=coverage==='common'?
+        average(Object.fromEntries(shared.filter(p=>raw?.cells[p]).map(p=>[p,raw.cells[p]]))):raw;
+      if(coverage==='common'&&cache[k+'_'+suite]){
+        cache[k+'_'+suite].baseline=raw.baseline;
+        cache[k+'_'+suite].local=raw.local;
+      }
+    });
+  }
+}
+// The same gradient as tinyasr's benchmark. Convert higher-is-better scores to distance from 100.
+  function scoreColors(val, scale) {
+    const t = Math.max(0, Math.min(1, val / scale));
+    let hue, satL, litL;
+    if (t <= 0.45) {
+      const u = t / 0.45;
+      hue = 148 - u * (148 - 52);
+      satL = 58 + u * 18;
+      litL = 89 + u * 2;
+    } else {
+      const u = (t - 0.45) / 0.55;
+      hue = 52 - u * (52 - 4);
+      satL = 76 - u * 4;
+      litL = 91 - u * 4;
+    }
+    return [
+      `hsl(${hue.toFixed(1)}, ${satL.toFixed(0)}%, ${litL.toFixed(0)}%)`,
+      `hsl(${hue.toFixed(1)}, 60%, 22%)`,
+      `hsl(${hue.toFixed(1)}, 44%, 19%)`,
+      `hsl(${hue.toFixed(1)}, 76%, 80%)`,
+    ];
+  }
+
+
+function heatStyle(v,m){
+  const [a,b,c,d]=m==='mx'?scoreColors(v,10):scoreColors(100-v,50);
+  return `--bg-l:${a};--fg-l:${b};--bg-d:${c};--fg-d:${d}`;
+}
+function summary(){
+  columns();
+  for(const b of $('metrics').children){
+    b.setAttribute('aria-pressed',b.dataset.key===metric);
+    b.classList.toggle('active',b.dataset.key===metric);
+  }
+  const sep=i=>i===4?' group-sep':'';
+  const fl=ids.map(k=>cache[k+'_flores']).filter(a=>a&&Object.keys(a.cells).length);
+  const shared=Object.keys(fl[0]?.cells||{}).filter(p=>fl.every(a=>a.cells[p]));
+  const descriptions={shared:'Shared FLORES',out:'English → other',into:'Other → English',direct:'Non-English pairs'};
+  for(const k of ids){
+    const pairs=Object.entries(cache[k+'_flores']?.cells||{});
+    for(const [s,test] of Object.entries({shared:p=>shared.includes(p),out:p=>p.startsWith('en-'),into:p=>p.endsWith('-en'),direct:p=>!p.split('-').includes('en')})){
+      const a=average(Object.fromEntries(pairs.filter(([p])=>test(p))));
+      const raw=cache[k+'_flores'];
+      if(a){a.baseline=raw.baseline;a.local=raw.local}
+      cache[k+'_'+s]=a;
+    }
+  }
+  // Average row: shared directions only, each benchmark weighted equally.
+  const wm=ids.map(k=>cache[k+'_wmt']).filter(a=>a&&Object.keys(a.cells).length);
+  const sharedWmt=Object.keys(wm[0]?.cells||{}).filter(p=>wm.every(a=>a.cells[p]));
+  for(const k of ids){
+    const f=cache[k+'_shared'],w=average(Object.fromEntries(sharedWmt.filter(p=>cache[k+'_wmt']?.cells[p]).map(p=>[p,cache[k+'_wmt'].cells[p]])));
+    cache[k+'_avg']=f&&w?{value:(f.value+w.value)/2,n:f.n+w.n,pairs:Object.keys(f.cells).length+Object.keys(w.cells).length,tip:`FLORES-200 ${number(f.value)} · WMT24++ ${number(w.value)}`}:null;
+  }
+  const row=s=>ids.map((k,i)=>{
+    const x=cache[k+'_'+s];
+    if(!x)return '<td class="num empty'+sep(i)+'" title="'+(s==='avg'||coverage==='common'?'No shared measured directions in this selection':'No completed evaluation for this selection')+'">—</td>';
+    const n=s==='avg'?x.pairs:Object.keys(x.cells).length;
+    const best=s==='avg'&&!ids.some((other,j)=>{
+      const a=cache[other+'_'+s];
+      return (i<4)===(j<4)&&a&&(metric==='mx'?a.value<x.value:a.value>x.value);
+    });
+    if(s==='avg')return `<td class="num avg${sep(i)}${best?' best':''}" style="${heatStyle(x.value,metric)}" title="${x.tip}">${number(x.value,metric)}<span class="sub">${n} pairs</span></td>`;
+    return `<td class="num${sep(i)}${best?' best':''}" style="${heatStyle(x.value,metric)}"><button data-k="${k}" data-s="${s}" aria-label="${models[k].label} · ${datasets[s]} · ${number(x.value,metric)} · ${x.n} examples">${number(x.value,metric)}<span class="sub">${n?n+' pairs':'n='+x.n}</span></button></td>`;
+  }).join('');
+  function speed(x,k){
+    if(!x.cps)return '—';
+    if(x.device)return `<span title="${x.device}">${x.cps.toLocaleString('en')} chars/s<span class="sub">${k==='apple'?'M5 Pro':k==='mlkit'?'Emulator':'GPU'}</span></span>`;
+    const config=k==='tiny'?'Rust, AVX2 FP32, four threads, beam 4':k==='bergamot'?'WebAssembly, one thread, greedy':'llama.cpp, Q4_K_M, four threads, GPU offload disabled';
+    const tip='CPU only · AMD Threadripper PRO 9995WX · '+config+' · 576 source characters divided by total time for ten warm requests';
+    return `<span title="${tip}">${x.cps.toLocaleString('en')} chars/s<span class="sub">CPU</span></span>`;
+  }
+  const meta=(title,fn,cls='')=>`<tr class="meta-row-tr ${cls}"><td colspan="2" class="lang-cell">${title}</td>${ids.map((k,i)=>`<td class="meta-cell${sep(i)}${i===0?' meta-hi':''}">${fn(models[k],k)}</td>`).join('')}</tr>`;
+  const tag=(name,s,color)=>{
+    const label=descriptions[s]||(coverage==='common'?'Shared':'All measured');
+    const badge=`<span class="btag btag-${color}">${label}</span>`;
+    const head=descriptions[s]?'':`<td class="lang-cell desktop" rowspan="${s==='flores'?4:1}"><div class="lang-name">${name}</div></td>`;
+    return `<tr class="data-row">${head}<td class="bench-cell desktop">${badge}</td><td colspan="2" class="lang-cell mobile"><div class="lang-name">${name}</div>${badge}</td>${row(s)}</tr>`;
+  };
+  $('scores').innerHTML=`<thead>
+    <tr><th rowspan="2" colspan="2" class="corner-head">
+      <label>Directions<br><select id="coverage"><option value="all">All measured</option><option value="common">Shared only</option></select></label>
+    </th><th colspan="4" class="group-head grp-ondevice">On-Device Models</th><th colspan="5" class="group-head grp-oss group-sep">Open-Weight Large Models</th></tr>
+    <tr>${ids.map((k,i)=>`<th class="model-head grp-${i<4?'ondevice':'oss'}" scope="col"><div class="rot"><a class="mlink" href="${links[k]}" target="_blank" rel="noopener">${models[k].label}</a></div></th>`).join('')}</tr>
+    ${meta('Download size',(x,k)=>k==='tiny'?'<button data-k="tiny" data-s="size">'+x.mib+' MiB</button>':x.mib?(x.estimate?'≈':'')+(x.mib>=1024?(x.mib/1024).toFixed(2)+' GiB':x.mib.toFixed(1)+' MiB'):'—')}
+    <tr class="summary-row"><td colspan="2" class="lang-cell avg-row">Average <small>· FLORES + WMT, shared</small></td>${row('avg')}</tr>
+    </thead><tbody>
+    ${meta('Speed',speed,'speed-end')}
+    ${tag('FLORES-200','flores','fleurs')}
+    ${tag('FLORES-200','out','fleurs')}
+    ${tag('FLORES-200','into','fleurs')}
+    ${tag('FLORES-200','direct','fleurs')}
+    ${tag('WMT24++','wmt','cv')}
+    </tbody>`;
+  $('coverage').value=coverage;
+  $('coverage').onchange=e=>{coverage=e.target.value;summary()};
+  for(const b of $('scores').querySelectorAll('button[data-k]')){
+    b.onclick=()=>openPanel(b.dataset.k,b.dataset.s);
+  }
+}
+function openPanel(k,s){
+  hide();
+  $('dataset').value=s;
+  $('model').value=k;
+  $('scope').value='used';
+  $('view').value='score';
+  matrix();
+  $('explore').showModal();
+}
+function extraScores(data,k){
+  if(data?.rubric){
+    const r=data.rubric;
+    return [['Accuracy',r.accuracy],['Naturalness',r.naturalness],['Register',r.register],['Major errors',r.major_error+'%'],['Calques',r.calque+'%']];
+  }
+  return [];
+}
+function matrix(){
+  const s=$('dataset').value,isSize=s==='size';
+  const m=isSize?'size':metric;
+  if(isSize)$('model').value='tiny';
+  $('model').disabled=isSize;
+  const k=$('model').value;
+  $('view').disabled=k==='tiny';
+  if(k==='tiny')$('view').value='score';
+  const delta=$('view').value==='delta';
+  for(const b of $('scores').querySelectorAll('button'))b.classList.toggle('active',b.dataset.s===s&&b.dataset.k===k);
+  const get=id=>{
+    if(isSize){
+      const cells={};
+      for(const a of languages)for(const b of languages)if(a!==b)
+        cells[a+'-'+b]=[(sizes.core+sizes[a]+sizes[a+'_in']+sizes[b]+sizes[b+'_out'])/1048576,1];
+      return {cells};
+    }
+    return cache[id+'_'+s];
+  };
+  const data=get(k);let tt=delta?get('tiny'):null;
+  if(delta&&data?.baseline)tt={cells:data.baseline};
+  const hasPairs=!!Object.keys(data?.cells||{}).length;
+  $('scope').disabled=!hasPairs;
+  $('view').disabled=k==='tiny'||!hasPairs||(!isSize&&!Object.keys(cache['tiny_'+s]?.cells||{}).length);
+  if(m==='judge'&&!data?.baseline)$('view').disabled=true;
+  if($('view').disabled&&delta){$('view').value='score';return matrix()}
+  $('breakdown').replaceChildren();
+  $('panelTitle').textContent=hasPairs?'Language pairs':'Score details';
+  const extras=extraScores(data,k);
+  if(hasPairs&&extras.length&&!delta&&$('scope').value!=='core')$('breakdown').innerHTML='<dl>'+extras.map(([key,v])=>`<dt>${key}</dt><dd>${v}</dd>`).join('')+'</dl>';
+  const pairs={};
+  const core='en ru zh es ar fa tr de fr vi id ko'.split(' ');
+  const used=new Set();
+  for(const [p,[v,n]] of Object.entries(data?.cells||{})){
+    const [a,b]=p.split('-');
+    if($('scope').value==='core'&&(!core.includes(a)||!core.includes(b)))continue;
+    if(delta&&(tt?.cells[p]?.[1]!==n||(m==='judge'&&!data.baseline)))continue;
+    pairs[p]=[delta?tt.cells[p][0]-v:v,n];used.add(a);used.add(b);
+  }
+  let info=isSize?'Compressed MiB for one direction, including the shared core, both language files and the two directional packs.':
+    datasets[s]+' · '+({mx:'MetricX ↓',comet:'COMET-22 ×100 ↑',judge:'Gemma 4 judge ↑'})[m]+' · '+models[k].label;
+  if(!delta&&k!=='tiny'&&data?.matched!=null&&$('scope').value!=='core')info+=` · Same ${data.n} examples · TinyTranslate ${number(data.matched,m)} vs ${number(data.value,m)}.`;
+  if(!isSize&&m==='judge'&&data?.local)info+=' · Fixed sample · up to five items per direction.';
+  if(!isSize)info+=data?.local?' · Locally scored.':' · Archived scores.';
+  const count=Object.keys(pairs).length;
+  if ($('grid').scrollTop || $('grid').scrollLeft) $('grid').scrollTo(0,0);
+  if(!count){
+    $('description').textContent=info;
+    $('pair').textContent=(data?.value!=null?`Overall ${number(data.value,m)} on ${data.n} examples. `:'')+
+      (delta?'No matched cells available.':data&&!Object.keys(data.cells).length?'The saved report groups these examples across languages.':'No measurements in this selection.');
+    $('grid').replaceChildren();
+    const extra=extraScores(data,k);
+    if(extra.length)$('breakdown').innerHTML='<dl>'+extra.map(([key,v])=>`<dt>${key}</dt><dd>${v}</dd>`).join('')+'</dl>';
+    return;
+  }
+  const avg=average(pairs);
+  if(delta)info+=` · TinyTranslate minus ${models[k].label} · mean ${signed(avg.value,m)}. Green favors TinyTranslate.`;
+  else if(!isSize) info+=' · mean '+number(avg.value,m)+'.';
+  $('description').textContent=info;
+  const list=$('scope').value==='all'?languages:$('scope').value==='core'?core:languages.filter(x=>used.has(x));
+  const hint=count.toLocaleString('en')+' directions · '+(isSize?'':avg.n.toLocaleString('en')+' examples · ')+'Rows are sources, columns are destinations. Select a cell for details.';
+  $('pair').textContent=hint;
+  const vals=Object.values(pairs).map(x=>x[0]);
+  const min=Math.min(...vals),max=Math.max(...vals);
+  const options=list.map(a=>`<th title="${langs[a]}" scope="col">${a}</th>`).join('');
+  const cell=(a,b)=>{
+    const p=a+'-'+b;
+    if(!pairs[p])return '<td class="blank">'+(a===b?'':'–')+'</td>';
+    const [v]=pairs[p],frac=(v-min)/(max-min||1);
+    const good=(m==='mx'?-1:1)*v>0;
+    const color=delta?(good?'good':'bad'):'blue';
+    const heat=delta?Math.min(1,Math.abs(v)/(m==='mx'?1:5)):m==='mx'?1-frac:frac;
+    const plain=delta||isSize;
+    const style=plain?`background:color-mix(in srgb,var(--${color}) ${Math.round(heat*26)}%,var(--paper))`:heatStyle(v,m);
+    return `<td class="${plain?'':'num'}" tabindex="0" data-p="${p}" style="${style}">${delta?signed(v,m):number(v,m)}</td>`;
+  };
+  $('grid').innerHTML='<table><thead><tr><th>From ↓ To →</th>'+options+'</tr></thead><tbody>'+list.map(a=>`<tr><th scope="row" title="${langs[a]}">${a}</th>${list.map(b=>cell(a,b)).join('')}</tr>`).join('')+'</tbody></table>';
+  const detail=e=>{
+    const p=e.target.dataset.p;if(!p)return;
+    const [a,b]=p.split('-'),[v,n]=pairs[p];
+    $('pair').textContent=langs[a]+' → '+langs[b]+' · '+(delta?`TinyTranslate ${number(tt.cells[p][0],m)} vs ${models[k].label} ${number(data.cells[p][0],m)} · Δ ${signed(v,m)}`:number(v,m))+
+      (isSize?' MiB · additional source '+number((sizes[a]+sizes[a+'_in'])/1048576,m)+' MiB':' · '+n+' examples');
+  };
+  $('grid').onmouseover=detail;$('grid').onfocusin=detail;$('grid').onclick=detail;
+}
+$('model').innerHTML=ids.map(k=>`<option value="${k}">${models[k].label}</option>`).join('');
+for(const b of $('metrics').children)b.onclick=()=>{metric=b.dataset.key;if($('dataset').value==='size')$('dataset').value='flores';summary()};
+for(const id of ['model','dataset','scope','view'])$(id).onchange=matrix;
+$('expand').onclick=()=>$('explore').close();
+$('explore').onclick=e=>{
+  if(e.target!==$('explore'))return;
+  const r=e.target.getBoundingClientRect();
+  if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close();
+};
+// A compact preview is visible even when the full matrix is below the fold.
+const preview=document.createElement('div');
+preview.id='preview';
+preview.hidden=true;
+preview.setAttribute('aria-hidden','true');
+document.body.append(preview);
+let timer;
+function hide(){clearTimeout(timer);preview.hidden=true}
+function leave(){timer=setTimeout(hide,180)}
+preview.onmouseenter=()=>clearTimeout(timer);
+preview.onmouseleave=leave;
+$('scores').addEventListener('mouseover',e=>{
+  const b=e.target.closest('button[data-k]');
+  if(!b||$('explore').open||!matchMedia('(hover:hover)').matches)return;
+  clearTimeout(timer);
+  const {k,s}=b.dataset;
+  if(s==='size')return hide();
+  const d=cache[k+'_'+s],cells=d?.cells||{};
+  const title=models[k].label+' · '+datasets[s];
+  const {top,bottom}=b.getBoundingClientRect();
+  const above=top>innerHeight-bottom;
+  const space=Math.max(top,innerHeight-bottom)-12;
+  const src=languages.filter(a=>languages.some(t=>cells[a+'-'+t]));
+  const tgt=languages.filter(t=>languages.some(a=>cells[a+'-'+t]));
+  let text='';
+  if(!src.length)text=d.n+' examples · '+extraScores(d,k).slice(0,2).map(([key,v])=>key+' '+v).join(' · ');
+  else {
+    const rows=src.slice(0,Math.max(1,Math.floor((space-90)/16)));
+    const cols=tgt.slice(0,Math.max(1,Math.floor((innerWidth*.94-95)/46)));
+    text='<table><thead><tr><th>↓ →</th>'+cols.map(t=>'<th>'+t+'</th>').join('')+'</tr></thead><tbody>'+
+      rows.map(a=>'<tr><th>'+a+'</th>'+cols.map(t=>{
+        const v=cells[a+'-'+t];
+        return v?'<td class="num" style="'+heatStyle(v[0],metric)+'">'+number(v[0],metric)+'</td>':'<td>·</td>';
+      }).join('')+'</tr>').join('')+'</tbody></table>';
+    if(rows.length<src.length||cols.length<tgt.length)text+='<small>Preview cropped to fit.</small>';
+  }
+  preview.innerHTML='<strong>'+title+'</strong><div>'+text+'</div>';
+  preview.style.maxHeight=space+'px';
+  preview.style.top=above?'auto':bottom+5+'px';
+  preview.style.bottom=above?innerHeight-top+5+'px':'auto';
+  preview.hidden=false;
+  const left=Math.max(4,Math.min(innerWidth-preview.offsetWidth-4,b.getBoundingClientRect().left+(b.offsetWidth-preview.offsetWidth)/2));
+  preview.style.left=left+'px';
+});
+$('scores').addEventListener('mouseout',e=>{if(e.target.closest('button[data-k]'))leave()});
+$('scores').addEventListener('click',hide);
+window.addEventListener('scroll',hide);
+window.addEventListener('blur',hide);
+document.addEventListener('keydown',e=>{if(e.key==='Escape')hide()});
+summary();
+
+</script>
+</body></html>

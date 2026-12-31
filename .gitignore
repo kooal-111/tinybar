@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+dist/
+dist-ssr/
+
+# Rust / Tauri build
+src-tauri/target/
+*.pdb
+
+# Model downloads & temp files
+*.tzf
+*.tzf.gz
+*.ttpack
+*.ttpack.gz
+*.onnx
+*.bin
+*.tpar
+*.part
+*.tmp
+
+# Local config / secrets / logs
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
