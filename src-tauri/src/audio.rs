@@ -87,77 +87,203 @@ pub fn downmix_to_mono_f32<T: Copy>(
     out
 }
 
-/// Stateful linear-interpolation resampler that keeps continuous phase across chunks.
-///
-/// Because the last sample of each chunk is retained and the fractional cursor persists
-/// across calls, concatenating resampled chunks matches resampling the full stream
-/// without clicks or phase drift.
-pub struct LinearResampler {
-    in_rate: u32,
-    out_rate: u32,
-    ratio: f64,
-    pos: f64,
-    prev_last: Option<f32>,
+/// Smart mic downmix: if stereo has one dead channel (`max < 1e-5`) and one active channel
+/// (`max > 1e-3`), uses the active channel instead of halving amplitude by averaging with silence.
+pub fn downmix_mic_to_mono_f32<T: Copy>(
+    data: &[T],
+    channels: usize,
+    to_f32: impl Fn(T) -> f32,
+) -> Vec<f32> {
+    if channels == 2 && !data.is_empty() {
+        let mut max_l = 0.0_f32;
+        let mut max_r = 0.0_f32;
+        for frame in data.chunks_exact(2) {
+            let l = to_f32(frame[0]).abs();
+            let r = to_f32(frame[1]).abs();
+            if l.is_finite() && l > max_l {
+                max_l = l;
+            }
+            if r.is_finite() && r > max_r {
+                max_r = r;
+            }
+        }
+        if max_l < 1e-5 && max_r > 1e-3 {
+            return data.chunks_exact(2).map(|f| to_f32(f[1])).collect();
+        }
+        if max_r < 1e-5 && max_l > 1e-3 {
+            return data.chunks_exact(2).map(|f| to_f32(f[0])).collect();
+        }
+    }
+    downmix_to_mono_f32(data, channels, to_f32)
 }
 
-impl LinearResampler {
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+/// Stateful polyphase Hann-windowed-sinc anti-aliasing resampler.
+///
+/// Attenuates frequencies above the target Nyquist (8 kHz at 16 kHz output) so
+/// 48 kHz / 44.1 kHz mic noise and sibilants do not alias into speech bands.
+pub struct SincResampler {
+    passthrough: bool,
+    up: u64,
+    down: u64,
+    phases: usize,
+    half: usize,
+    taps: usize,
+    table: Vec<f32>,
+    buf: Vec<f32>,
+    pos_num: u64,
+}
+
+pub type LinearResampler = SincResampler;
+
+impl SincResampler {
     pub fn new(in_rate: u32, out_rate: u32) -> Self {
-        let ratio = if in_rate == 0 || out_rate == 0 {
-            1.0
-        } else {
-            let r = in_rate as f64 / out_rate as f64;
-            if r.is_finite() && r > 0.0 { r } else { 1.0 }
-        };
+        if in_rate == 0 || out_rate == 0 || in_rate == out_rate {
+            return Self {
+                passthrough: true,
+                up: 1,
+                down: 1,
+                phases: 1,
+                half: 0,
+                taps: 0,
+                table: Vec::new(),
+                buf: Vec::new(),
+                pos_num: 0,
+            };
+        }
+
+        let g = gcd_u64(in_rate as u64, out_rate as u64);
+        let up = out_rate as u64 / g;
+        let down = in_rate as u64 / g;
+        let ratio = (out_rate as f64 / in_rate as f64).min(1.0);
+        let cutoff = ratio * 0.92;
+        let half = (12.0 / cutoff).ceil() as usize;
+        let taps = 2 * half;
+        let phases = (up as usize).min(512);
+
+        let pi = std::f64::consts::PI;
+        let mut table = vec![0.0_f32; phases * taps];
+        let mut w = vec![0.0_f64; taps];
+
+        for (ph, row) in table.chunks_exact_mut(taps).enumerate() {
+            let frac = ph as f64 / phases as f64;
+            let mut norm = 0.0_f64;
+            for (j, slot) in w.iter_mut().enumerate() {
+                let dist = (j as f64 - half as f64 + 1.0) - frac;
+                let x = dist * cutoff;
+                let sinc = if x.abs() < 1e-9 {
+                    1.0
+                } else {
+                    (pi * x).sin() / (pi * x)
+                };
+                let win = 0.5 + 0.5 * (pi * dist / half as f64).cos();
+                let val = sinc * win.max(0.0);
+                *slot = val;
+                norm += val;
+            }
+            let inv = if norm.abs() > 1e-12 { 1.0 / norm } else { 1.0 };
+            for (dst, &val) in row.iter_mut().zip(&w) {
+                *dst = (val * inv) as f32;
+            }
+        }
 
         Self {
-            in_rate,
-            out_rate,
-            ratio,
-            pos: 0.0,
-            prev_last: None,
+            passthrough: false,
+            up,
+            down,
+            phases,
+            half,
+            taps,
+            table,
+            buf: vec![0.0_f32; half],
+            pos_num: (half as u64) * up,
         }
     }
 
-    /// Resamples the next contiguous mono chunk.
+    /// Resamples the next contiguous mono chunk with continuous filter state.
     pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
         if input.is_empty() {
             return Vec::new();
         }
-
-        if self.in_rate == 0 || self.out_rate == 0 || self.in_rate == self.out_rate {
-            self.prev_last = Some(input[input.len() - 1]);
-            self.pos = 0.0;
+        if self.passthrough {
             return input.to_vec();
         }
 
-        let len = input.len();
-        let max_pos = len as f64 - 1.0;
-        let est_out = ((len as f64 / self.ratio).ceil() as usize).saturating_add(2);
+        self.buf.extend_from_slice(input);
+        let est_out = ((input.len() as u64 * self.up) / self.down) as usize + 2;
         let mut out = Vec::with_capacity(est_out);
 
-        while self.pos < max_pos {
-            let idx = self.pos.floor() as isize;
-            let (s0, s1, frac) = if idx < 0 {
-                // Interpolate between the last sample of the previous chunk and input[0].
-                let prev = self.prev_last.unwrap_or(input[0]);
-                let f = (self.pos + 1.0).clamp(0.0, 1.0) as f32;
-                (prev, input[0], f)
-            } else {
-                let i = idx as usize;
-                let f = (self.pos - idx as f64).clamp(0.0, 1.0) as f32;
-                (input[i], input[i + 1], f)
-            };
-
-            out.push(s0 + (s1 - s0) * frac);
-            self.pos += self.ratio;
+        loop {
+            let c = (self.pos_num / self.up) as usize;
+            if c + self.half >= self.buf.len() {
+                break;
+            }
+            let ph = (((self.pos_num % self.up) as usize) * self.phases) / (self.up as usize);
+            let row = &self.table[ph * self.taps..(ph + 1) * self.taps];
+            let start = c + 1 - self.half;
+            let slice = &self.buf[start..start + self.taps];
+            let mut acc = 0.0_f32;
+            for (&s, &coef) in slice.iter().zip(row.iter()) {
+                acc += s * coef;
+            }
+            out.push(acc);
+            self.pos_num += self.down;
         }
 
-        self.pos -= len as f64;
-        if self.pos < -1.0 {
-            self.pos = -1.0;
+        let next_c = (self.pos_num / self.up) as usize;
+        let consume = next_c.saturating_add(1).saturating_sub(self.half);
+        if consume > 0 && consume <= self.buf.len() {
+            self.buf.drain(..consume);
+            self.pos_num -= (consume as u64) * self.up;
         }
-        self.prev_last = Some(input[len - 1]);
+
         out
+    }
+}
+
+/// First-order high-pass DC blocker (~51 Hz corner at 16 kHz) to remove USB mic DC offset and rumble.
+pub struct DcBlocker {
+    prev_x: f32,
+    prev_y: f32,
+    pole: f32,
+}
+
+impl DcBlocker {
+    pub fn new() -> Self {
+        Self {
+            prev_x: 0.0,
+            prev_y: 0.0,
+            pole: 0.98,
+        }
+    }
+
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        let mut px = self.prev_x;
+        let mut py = self.prev_y;
+        let pole = self.pole;
+        for s in samples.iter_mut() {
+            let x = if s.is_finite() { *s } else { 0.0 };
+            let y = x - px + pole * py;
+            px = x;
+            py = y;
+            *s = y.clamp(-1.0, 1.0);
+        }
+        self.prev_x = px;
+        self.prev_y = py;
+    }
+}
+
+impl Default for DcBlocker {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -308,7 +434,8 @@ fn run_capture_thread(
 
     let stream = match sample_format {
         cpal::SampleFormat::F32 => {
-            let mut resampler = LinearResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
             device.build_input_stream(
                 &config,
                 move |data: &[f32], _| {
@@ -317,6 +444,7 @@ fn run_capture_thread(
                         channels,
                         |s| s,
                         &mut resampler,
+                        &mut dc,
                         &chunk_tx,
                         &level_cb,
                         &mut frames_acc,
@@ -328,7 +456,8 @@ fn run_capture_thread(
             )
         }
         cpal::SampleFormat::I16 => {
-            let mut resampler = LinearResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
             device.build_input_stream(
                 &config,
                 move |data: &[i16], _| {
@@ -337,6 +466,7 @@ fn run_capture_thread(
                         channels,
                         |s| s as f32 / (i16::MAX as f32 + 1.0),
                         &mut resampler,
+                        &mut dc,
                         &chunk_tx,
                         &level_cb,
                         &mut frames_acc,
@@ -348,7 +478,8 @@ fn run_capture_thread(
             )
         }
         cpal::SampleFormat::I32 => {
-            let mut resampler = LinearResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
             device.build_input_stream(
                 &config,
                 move |data: &[i32], _| {
@@ -357,6 +488,7 @@ fn run_capture_thread(
                         channels,
                         |s| s as f32 / (i32::MAX as f32 + 1.0),
                         &mut resampler,
+                        &mut dc,
                         &chunk_tx,
                         &level_cb,
                         &mut frames_acc,
@@ -368,7 +500,8 @@ fn run_capture_thread(
             )
         }
         cpal::SampleFormat::U16 => {
-            let mut resampler = LinearResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
             device.build_input_stream(
                 &config,
                 move |data: &[u16], _| {
@@ -377,6 +510,7 @@ fn run_capture_thread(
                         channels,
                         |s| (s as f32 - 32_768.0) / 32_768.0,
                         &mut resampler,
+                        &mut dc,
                         &chunk_tx,
                         &level_cb,
                         &mut frames_acc,
@@ -388,7 +522,8 @@ fn run_capture_thread(
             )
         }
         cpal::SampleFormat::I8 => {
-            let mut resampler = LinearResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
             device.build_input_stream(
                 &config,
                 move |data: &[i8], _| {
@@ -397,6 +532,7 @@ fn run_capture_thread(
                         channels,
                         |s| s as f32 / 128.0,
                         &mut resampler,
+                        &mut dc,
                         &chunk_tx,
                         &level_cb,
                         &mut frames_acc,
@@ -408,7 +544,8 @@ fn run_capture_thread(
             )
         }
         cpal::SampleFormat::U8 => {
-            let mut resampler = LinearResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
             device.build_input_stream(
                 &config,
                 move |data: &[u8], _| {
@@ -417,6 +554,7 @@ fn run_capture_thread(
                         channels,
                         |s| (s as f32 - 128.0) / 128.0,
                         &mut resampler,
+                        &mut dc,
                         &chunk_tx,
                         &level_cb,
                         &mut frames_acc,
@@ -446,11 +584,13 @@ fn run_capture_thread(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_samples<T: Copy>(
     data: &[T],
     channels: usize,
     to_f32: impl Fn(T) -> f32,
-    resampler: &mut LinearResampler,
+    resampler: &mut SincResampler,
+    dc_blocker: &mut DcBlocker,
     chunk_tx: &SyncSender<Vec<f32>>,
     level_cb: &impl Fn(f32),
     frames_acc: &mut usize,
@@ -460,13 +600,14 @@ fn handle_samples<T: Copy>(
         return;
     }
 
-    let mono = downmix_to_mono_f32(data, channels, to_f32);
+    let mono = downmix_mic_to_mono_f32(data, channels, to_f32);
     if mono.is_empty() {
         return;
     }
 
-    let resampled = resampler.process(&mono);
+    let mut resampled = resampler.process(&mono);
     if !resampled.is_empty() {
+        dc_blocker.process_in_place(&mut resampled);
         *frames_acc = frames_acc.saturating_add(resampled.len());
         if *frames_acc >= emit_every_frames {
             *frames_acc = 0;
@@ -515,7 +656,11 @@ mod tests {
             out_chunked.extend(chunked.process(chunk));
         }
 
-        assert_eq!(out_whole.len(), 16_000);
+        assert!(
+            (out_whole.len() as isize - 16_000).abs() <= 50,
+            "unexpected length: {}",
+            out_whole.len()
+        );
         assert_eq!(out_chunked.len(), out_whole.len());
 
         let max_diff = out_whole
@@ -536,17 +681,17 @@ mod tests {
             .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 44_100.0).sin())
             .collect();
 
-        let mut whole = LinearResampler::new(44_100, 16_000);
+        let mut whole = SincResampler::new(44_100, 16_000);
         let out_whole = whole.process(&signal);
 
-        let mut chunked = LinearResampler::new(44_100, 16_000);
+        let mut chunked = SincResampler::new(44_100, 16_000);
         let mut out_chunked = Vec::new();
         for chunk in signal.chunks(441) {
             out_chunked.extend(chunked.process(chunk));
         }
 
         assert!(
-            (out_whole.len() as isize - 16_000).abs() <= 1,
+            (out_whole.len() as isize - 16_000).abs() <= 50,
             "unexpected length: {}",
             out_whole.len()
         );
@@ -561,6 +706,62 @@ mod tests {
             max_diff < 1e-5,
             "chunked 44.1k->16k resampling diverged: max_diff={max_diff}"
         );
+    }
+
+    #[test]
+    fn sinc_resampler_rejects_14khz_aliasing() {
+        let total_in = 48_000usize;
+        let high_tone: Vec<f32> = (0..total_in)
+            .map(|i| (2.0 * std::f32::consts::PI * 14_000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut r = SincResampler::new(48_000, 16_000);
+        let out = r.process(&high_tone);
+        let steady = &out[500..];
+        let rms = (steady.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>()
+            / steady.len() as f64)
+            .sqrt();
+        assert!(rms < 0.02, "14 kHz tone aliased through filter: rms={rms}");
+    }
+
+    #[test]
+    fn sinc_resampler_preserves_1khz_speech_tone() {
+        let total_in = 48_000usize;
+        let speech_tone: Vec<f32> = (0..total_in)
+            .map(|i| (2.0 * std::f32::consts::PI * 1_000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut r = SincResampler::new(48_000, 16_000);
+        let out = r.process(&speech_tone);
+        let steady = &out[500..];
+        let rms = (steady.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>()
+            / steady.len() as f64)
+            .sqrt();
+        assert!(rms > 0.65, "1 kHz speech tone attenuated: rms={rms}");
+    }
+
+    #[test]
+    fn dc_blocker_removes_dc_and_keeps_speech() {
+        let mut dc = DcBlocker::new();
+        let mut offset = vec![0.35_f32; 4000];
+        dc.process_in_place(&mut offset);
+        assert!(offset.last().copied().unwrap_or(1.0).abs() < 0.01);
+
+        let mut dc2 = DcBlocker::new();
+        let mut tone: Vec<f32> = (0..4000)
+            .map(|i| (2.0 * std::f32::consts::PI * 1_000.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        dc2.process_in_place(&mut tone);
+        let steady = &tone[500..];
+        let rms = (steady.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>()
+            / steady.len() as f64)
+            .sqrt();
+        assert!(rms > 0.65, "1 kHz tone damaged by DC blocker: rms={rms}");
+    }
+
+    #[test]
+    fn downmix_mic_picks_active_mono_in_stereo_stream() {
+        let stereo = [0.0_f32, 0.5, 0.0, -0.5, 0.0, 0.25];
+        let mono = downmix_mic_to_mono_f32(&stereo, 2, |s| s);
+        assert_eq!(mono, vec![0.5, -0.5, 0.25]);
     }
 
     #[test]

@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use tinyasr::{Event, Models, Options, Session, Word};
 
 const SAMPLE_RATE_U64: u64 = tinyasr::SAMPLE_RATE as u64;
-const AUTO_LID_BUFFER_SAMPLES: usize = tinyasr::SAMPLE_RATE as usize; // ~1.0 s at 16 kHz
+const AUTO_LID_MIN_SPEECH_SAMPLES: usize = 19_200; // ~1.2 s of VAD-confirmed speech at 16 kHz
+const AUTO_LID_MAX_BUFFER_SAMPLES: usize = 80_000; // 5.0 s ceiling before forcing fallback
+const AUTO_LID_CHECK_STEP_SAMPLES: usize = 5_600; // check VAD ~every 0.35 s
+const AUTO_LID_MIN_CONFIDENCE: f32 = 0.75; // require high confidence before leaving fallback language
 const RECV_POLL_MS: u64 = 50;
 
 /// Incremental transcript snapshot emitted during live recording.
@@ -185,7 +188,22 @@ pub fn load_lid_model(
     Ok(lid)
 }
 
-/// Detects the spoken language among `candidates` using `lid`, falling back cleanly if unavailable.
+/// Selects a detected language only if it matches fallback or clears `min_confidence`.
+pub fn choose_by_confidence(
+    detected: Option<(String, f32)>,
+    safe_fallback: &str,
+    min_confidence: f32,
+) -> String {
+    match detected {
+        Some((lang, prob)) if lang.eq_ignore_ascii_case(safe_fallback) || prob >= min_confidence => {
+            lang
+        }
+        _ => safe_fallback.to_string(),
+    }
+}
+
+/// Detects the spoken language among `candidates` using `lid`, requiring high confidence
+/// before switching away from `fallback`.
 pub fn resolve_auto_language(
     lid: Option<&tinyasr::lid::Model>,
     buf_16k: &[f32],
@@ -198,9 +216,11 @@ pub fn resolve_auto_language(
     }
 
     if let Some(model) = lid {
-        if let Some((lang, _prob)) = model.detect(buf_16k, candidates) {
-            return lang;
-        }
+        return choose_by_confidence(
+            model.detect(buf_16k, candidates),
+            &safe_fallback,
+            AUTO_LID_MIN_CONFIDENCE,
+        );
     }
 
     safe_fallback
@@ -304,6 +324,7 @@ pub fn run_live_asr_worker(
     let mut committed_words: Vec<Word> = Vec::new();
     let mut partial_words: Vec<Word> = Vec::new();
     let mut lid_buf: Vec<f32> = Vec::new();
+    let mut next_lid_check: usize = AUTO_LID_MIN_SPEECH_SAMPLES;
 
     let mut detected_lang = String::new();
     let mut session: Option<Session<'_>> = if auto_mode {
@@ -343,28 +364,43 @@ pub fn run_live_asr_worker(
                     }
                 } else {
                     lid_buf.extend_from_slice(&chunk);
-                    if lid_buf.len() >= AUTO_LID_BUFFER_SAMPLES {
-                        let chosen = resolve_auto_language(
-                            lid.as_deref(),
-                            &lid_buf,
-                            &candidates,
-                            default_fallback,
-                        );
-                        let mut sess = Session::new(&models, &chosen, make_options())?;
-                        detected_lang = sess.lang().to_string();
-                        let events = sess.push(&lid_buf);
-                        lid_buf.clear();
-                        let changed = apply_events(events, &mut committed_words, &mut partial_words);
-                        if changed {
-                            emit(&committed_words, &partial_words, &detected_lang);
+                    let hit_ceiling = lid_buf.len() >= AUTO_LID_MAX_BUFFER_SAMPLES;
+                    let should_check = lid_buf.len() >= next_lid_check || hit_ceiling;
+                    if should_check {
+                        let voiced_opt = lid.as_deref().and_then(|m| m.speech(&lid_buf));
+                        let ready_speech = voiced_opt
+                            .as_ref()
+                            .is_some_and(|v| v.len() >= AUTO_LID_MIN_SPEECH_SAMPLES);
+                        if ready_speech || hit_ceiling || lid.is_none() {
+                            let detect_slice: &[f32] = voiced_opt
+                                .as_deref()
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or(&lid_buf);
+                            let chosen = resolve_auto_language(
+                                lid.as_deref(),
+                                detect_slice,
+                                &candidates,
+                                default_fallback,
+                            );
+                            let mut sess = Session::new(&models, &chosen, make_options())?;
+                            detected_lang = sess.lang().to_string();
+                            let events = sess.push(&lid_buf);
+                            lid_buf.clear();
+                            let changed =
+                                apply_events(events, &mut committed_words, &mut partial_words);
+                            if changed {
+                                emit(&committed_words, &partial_words, &detected_lang);
+                            } else {
+                                on_update(TranscriptUpdate {
+                                    committed: String::new(),
+                                    partial: String::new(),
+                                    detected_lang: Some(detected_lang.clone()),
+                                });
+                            }
+                            session = Some(sess);
                         } else {
-                            on_update(TranscriptUpdate {
-                                committed: String::new(),
-                                partial: String::new(),
-                                detected_lang: Some(detected_lang.clone()),
-                            });
+                            next_lid_check = lid_buf.len().saturating_add(AUTO_LID_CHECK_STEP_SAMPLES);
                         }
-                        session = Some(sess);
                     }
                 }
             }
@@ -486,6 +522,18 @@ mod tests {
     fn resolve_auto_language_falls_back_safely() {
         let candidates = ["en", "ru", "uk"];
         assert_eq!(resolve_auto_language(None, &[], &candidates, "ru"), "ru");
+        assert_eq!(
+            choose_by_confidence(Some(("en".to_string(), 0.52)), "ru", AUTO_LID_MIN_CONFIDENCE),
+            "ru"
+        );
+        assert_eq!(
+            choose_by_confidence(Some(("en".to_string(), 0.89)), "ru", AUTO_LID_MIN_CONFIDENCE),
+            "en"
+        );
+        assert_eq!(
+            choose_by_confidence(Some(("ru".to_string(), 0.30)), "ru", AUTO_LID_MIN_CONFIDENCE),
+            "ru"
+        );
         assert_eq!(resolve_auto_language(None, &[0.0; 160], &candidates, "de"), "en");
         assert_eq!(resolve_auto_language(None, &[0.0; 160], &candidates, "uk-UA"), "uk");
     }
