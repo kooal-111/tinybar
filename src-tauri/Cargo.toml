@@ -20,7 +20,7 @@ tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-process = "2"
-window-vibrancy = "0.6"
+window-vibrancy = "0.8"
 
 tinyasr = { path = "vendor/tinyasr" }
 tinytranslate = { path = "vendor/tinytranslate" }
