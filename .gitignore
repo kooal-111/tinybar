@@ -21,6 +21,12 @@ src-tauri/target/
 # Local config / secrets / logs
 .env
 .env.*
+.tinybar-keys/
+.playwright-mcp/
+*.key
+*.pfx
+*.p12
+*.sig
 *.log
 .DS_Store
 Thumbs.db

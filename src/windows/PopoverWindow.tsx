@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { renderSafeHtmlTokens } from '../components/TranslatorView';
 import {
+  CloseIcon,
+  PasteArrowIcon,
+  SparklesIcon,
+  SwapIcon,
+  TranslateIcon,
+} from '../components/ui/Icons';
+import TactileCopyButton from '../components/ui/TactileCopyButton';
+import {
   copyText,
   hidePopover,
   isTauri,
@@ -25,6 +33,7 @@ export default function PopoverWindow() {
   const [isHtml, setIsHtml] = useState<boolean>(false);
   const [elapsedMs, setElapsedMs] = useState<number>(inTauri ? 0 : 210);
   const [loading, setLoading] = useState<boolean>(false);
+  const [swapRotated, setSwapRotated] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const activeReqRef = useRef<string>('');
@@ -80,7 +89,6 @@ export default function PopoverWindow() {
     };
   }, []);
 
-  // Escape hides popover
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -93,6 +101,7 @@ export default function PopoverWindow() {
   }, []);
 
   const handleSwap = async () => {
+    setSwapRotated((v) => !v);
     const nextSrc = tgtLang;
     const nextTgt = srcLang;
     const nextInput = translatedText || sourceText;
@@ -130,12 +139,14 @@ export default function PopoverWindow() {
   };
 
   const handleCopy = async () => {
-    if (!translatedText) return;
+    if (!translatedText) return false;
     try {
       await copyText(translatedText);
       flash('Скопировано');
+      return true;
     } catch {
       flash('Ошибка копирования');
+      return false;
     }
   };
 
@@ -164,31 +175,20 @@ export default function PopoverWindow() {
         <header className="popover-header" data-tauri-drag-region>
           <div className="popover-pair" data-tauri-drag-region>
             <span className="app-icon sm" aria-hidden="true">
-              <svg
-                width="10"
-                height="10"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.1"
-                strokeLinecap="round"
-              >
-                <rect x="5" y="2" width="6" height="8" rx="3" />
-                <path d="M3 8a5 5 0 0 0 10 0" />
-              </svg>
+              <TranslateIcon size={11} />
             </span>
-            <span data-tauri-drag-region>
+            <span className="mono" data-tauri-drag-region>
               {formatLangShort(srcLang)} → {formatLangShort(tgtLang)}
             </span>
             <button
               type="button"
-              className="swap-btn sm"
+              className={`swap-btn sm${swapRotated ? ' rotated' : ''}`}
               title="Поменять языки местами"
               aria-label="Поменять языки в поповере"
               disabled={Boolean(errorMsg) && !sourceText}
               onClick={() => void handleSwap()}
             >
-              ⇄
+              <SwapIcon size={13} />
             </button>
           </div>
 
@@ -203,31 +203,27 @@ export default function PopoverWindow() {
               aria-label="Закрыть поповер"
               onClick={() => void hidePopover()}
             >
-              <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true">
-                <path
-                  d="M2.5 2.5l7 7M9.5 2.5l-7 7"
-                  stroke="currentColor"
-                  strokeWidth="1.3"
-                  strokeLinecap="round"
-                />
-              </svg>
+              <CloseIcon size={12.5} />
             </button>
           </div>
         </header>
 
         {sourceText && (
-          <div className="popover-source" title={sourceText}>
+          <div className="popover-source" title={sourceText} tabIndex={0}>
             {sourceText}
           </div>
         )}
 
-        <div className="popover-body" aria-live="polite">
+        <div className="popover-body" aria-live="polite" tabIndex={0}>
           {errorMsg ? (
             <span style={{ color: 'var(--rec)' }} role="alert">
               {errorMsg}
             </span>
           ) : translatedText ? (
-            renderSafeHtmlTokens(translatedText, isHtml)
+            <>
+              {renderSafeHtmlTokens(translatedText, isHtml)}
+              {loading && <span className="live-voice-caret" aria-hidden="true" />}
+            </>
           ) : (
             <span style={{ color: 'var(--text-muted)' }}>
               {loading ? 'Перевожу выделенный текст…' : 'Нет текста для перевода'}
@@ -236,30 +232,31 @@ export default function PopoverWindow() {
         </div>
 
         <footer className="popover-actions">
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
+          <TactileCopyButton
+            variant="primary"
+            size="sm"
+            label="Копировать"
             disabled={!translatedText || Boolean(errorMsg)}
-            onClick={() => void handleCopy()}
-          >
-            Копировать
-          </button>
+            onCopy={handleCopy}
+          />
           <button
             type="button"
             className="btn btn-sm"
             disabled={!translatedText || Boolean(errorMsg)}
             onClick={() => void handleReplace()}
           >
-            Заменить
+            <PasteArrowIcon size={13} />
+            <span>Заменить</span>
           </button>
           <button
             type="button"
             className="btn btn-sm"
             onClick={() => void handleToStudio()}
           >
-            В студию
+            <SparklesIcon size={13} />
+            <span>В студию</span>
           </button>
-          <span className="popover-esc-hint">Esc</span>
+          <span className="popover-esc-hint kbd">Esc</span>
         </footer>
       </section>
     </div>

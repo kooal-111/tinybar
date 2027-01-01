@@ -1,4 +1,5 @@
-//! Live streaming ASR, language identification, and prompt preset formatting built on `tinyasr`.
+//! Live streaming ASR, personal vocabulary context biasing, language identification,
+//! and prompt preset formatting built on `tinyasr`.
 
 use std::fs;
 use std::path::Path;
@@ -16,6 +17,7 @@ const AUTO_LID_MAX_BUFFER_SAMPLES: usize = 80_000; // 5.0 s ceiling before forci
 const AUTO_LID_CHECK_STEP_SAMPLES: usize = 5_600; // check VAD ~every 0.35 s
 const AUTO_LID_MIN_CONFIDENCE: f32 = 0.75; // require high confidence before leaving fallback language
 const RECV_POLL_MS: u64 = 50;
+const MAX_CONTEXT_PHRASES: usize = 256;
 
 /// Incremental transcript snapshot emitted during live recording.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,27 +35,67 @@ pub struct LiveAsrResult {
     pub duration_ms: u64,
 }
 
-/// Joins recognized words into text while respecting `Word::join` (no leading space when `join == true`).
+/// Sanitizes user-provided vocabulary terms (trims whitespace, deduplicates case-insensitively, caps at 256).
+pub fn sanitize_context_phrases(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen_lower = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 80 {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if seen_lower.contains(&lower) {
+            continue;
+        }
+        seen_lower.push(lower);
+        out.push(trimmed.to_string());
+        if out.len() >= MAX_CONTEXT_PHRASES {
+            break;
+        }
+    }
+    out
+}
+
+/// Joins recognized words into text while respecting `Word::join` and `\n` line/paragraph breaks.
 pub fn join_words(words: &[Word]) -> String {
     let mut out = String::new();
     for w in words {
-        let t = w.text.trim();
-        if t.is_empty() {
+        if w.text.is_empty() {
+            continue;
+        }
+        if w.text.chars().all(|c| c == '\n') {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push_str(&w.text);
+            continue;
+        }
+        let leading_newlines: String = w.text.chars().take_while(|&c| c == '\n').collect();
+        let rest = w.text[leading_newlines.len()..].trim();
+        if !leading_newlines.is_empty() {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push_str(&leading_newlines);
+        }
+        if rest.is_empty() {
             continue;
         }
         if !out.is_empty() && !w.join && !out.ends_with(char::is_whitespace) {
             out.push(' ');
         }
-        out.push_str(t);
+        out.push_str(rest);
     }
     out
 }
 
-/// Applies a prompt formatting preset (`"raw"` / `None`, `"agent"`, or `"short"`).
+/// Applies a prompt formatting preset (`"raw"` / `None`, `"agent"`, or `"short"`),
+/// matching `src/lib/promptPresets.ts` 1-to-1.
 pub fn format_prompt_preset(text: &str, preset: Option<&str>) -> String {
     let mode = preset.unwrap_or("raw").trim().to_ascii_lowercase();
     match mode.as_str() {
-        "" | "raw" => text.to_string(),
+        "" | "raw" => text.trim().to_string(),
         "agent" => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
@@ -70,17 +112,17 @@ pub fn format_prompt_preset(text: &str, preset: Option<&str>) -> String {
             }
         }
         "short" => condense_short(text),
-        _ => text.to_string(),
+        _ => text.trim().to_string(),
     }
 }
 
-fn is_predominantly_latin(text: &str) -> bool {
+pub fn is_predominantly_latin(text: &str) -> bool {
     let mut latin = 0usize;
     let mut cyrillic = 0usize;
     for ch in text.chars() {
         if ch.is_ascii_alphabetic() {
             latin += 1;
-        } else if ('\u{0400}'..='\u{04FF}').contains(&ch) {
+        } else if ('\u{0400}'..='\u{052F}').contains(&ch) {
             cyrillic += 1;
         }
     }
@@ -88,64 +130,150 @@ fn is_predominantly_latin(text: &str) -> bool {
 }
 
 fn condense_short(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     let mut out_words: Vec<String> = Vec::new();
-    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut stripped_leading = false;
     let mut i = 0;
 
     while i < tokens.len() {
-        let lower_cur = strip_edge_punct(tokens[i]).to_lowercase();
+        let cur_bare = strip_edge_punct(tokens[i]).to_lowercase();
 
-        // Check two-word filler phrases.
+        // Check 3-word filler ("на самом деле")
+        if i + 2 < tokens.len() {
+            let n1 = strip_edge_punct(tokens[i + 1]).to_lowercase();
+            let n2 = strip_edge_punct(tokens[i + 2]).to_lowercase();
+            if cur_bare == "на" && n1 == "самом" && n2 == "деле" {
+                preserve_trailing_sentence_punct(tokens[i + 2], &mut out_words);
+                if out_words.is_empty() {
+                    stripped_leading = true;
+                }
+                i += 3;
+                continue;
+            }
+        }
+
+        // Check 2-word filler phrases
         if i + 1 < tokens.len() {
-            let lower_next = strip_edge_punct(tokens[i + 1]).to_lowercase();
-            let bigram = format!("{lower_cur} {lower_next}");
+            let next_bare = strip_edge_punct(tokens[i + 1]).to_lowercase();
+            let bigram = format!("{cur_bare} {next_bare}");
             if matches!(
                 bigram.as_str(),
-                "you know" | "i mean" | "как бы" | "в общем" | "так сказать"
+                "как бы"
+                    | "в общем"
+                    | "в принципе"
+                    | "так сказать"
+                    | "то есть"
+                    | "you know"
+                    | "i mean"
+                    | "kind of"
+                    | "sort of"
             ) {
+                preserve_trailing_sentence_punct(tokens[i + 1], &mut out_words);
+                if out_words.is_empty() {
+                    stripped_leading = true;
+                }
                 i += 2;
                 continue;
             }
         }
 
-        // Single-word fillers (RU / EN).
+        // Single-word fillers (RU / EN)
         if matches!(
-            lower_cur.as_str(),
-            "uh" | "um"
-                | "erm"
-                | "er"
-                | "hmm"
-                | "ну"
+            cur_bare.as_str(),
+            "ну"
+                | "короче"
+                | "типа"
+                | "значит"
+                | "собственно"
+                | "слушай"
+                | "слушайте"
+                | "вот"
+                | "эм"
                 | "ээ"
                 | "эээ"
                 | "э"
-                | "эм"
+                | "э-э"
                 | "мм"
+                | "хм"
                 | "аа"
                 | "ааа"
-                | "типа"
-                | "короче"
-                | "значит"
+                | "uh"
+                | "um"
+                | "erm"
+                | "er"
+                | "hmm"
+                | "basically"
+                | "literally"
         ) {
+            preserve_trailing_sentence_punct(tokens[i], &mut out_words);
+            if out_words.is_empty() {
+                stripped_leading = true;
+            }
             i += 1;
             continue;
         }
 
-        let cleaned = tokens[i].trim_matches(|c: char| matches!(c, ',' | ';') && lower_cur.is_empty());
+        let cleaned = tokens[i]
+            .trim_start_matches(|c: char| matches!(c, ',' | ';'))
+            .to_string();
         if !cleaned.is_empty() {
-            out_words.push(cleaned.to_string());
+            out_words.push(cleaned);
         }
         i += 1;
     }
 
-    let joined = out_words.join(" ");
-    joined
+    let mut joined = out_words
+        .join(" ")
         .trim_matches(|c: char| matches!(c, ',' | ';' | ' '))
-        .to_string()
+        .to_string();
+
+    // If original text started with uppercase or we stripped a leading capitalized filler, capitalize first char
+    let orig_started_upper = trimmed
+        .chars()
+        .find(|c| c.is_alphabetic())
+        .is_some_and(char::is_uppercase);
+
+    if (stripped_leading && orig_started_upper) && !joined.is_empty() {
+        let mut chars = joined.chars();
+        if let Some(first) = chars.next() {
+            if first.is_lowercase() {
+                let upper: String = first.to_uppercase().collect();
+                joined = format!("{upper}{}", chars.as_str());
+            }
+        }
+    }
+
+    joined
+}
+
+fn preserve_trailing_sentence_punct(token: &str, out_words: &mut [String]) {
+    let trail: String = token
+        .chars()
+        .rev()
+        .take_while(|c| matches!(c, '.' | '!' | '?' | '…'))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if !trail.is_empty() {
+        if let Some(last) = out_words.last_mut() {
+            while last.ends_with(',') || last.ends_with(';') {
+                last.pop();
+            }
+            if !last.ends_with(['.', '!', '?', '…']) {
+                last.push_str(&trail);
+            }
+        }
+    }
 }
 
 fn strip_edge_punct(token: &str) -> &str {
-    token.trim_matches(|c: char| !c.is_alphanumeric())
+    token.trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
 }
 
 /// Loads a `tinyasr` recognizer pack, Silero VAD, and optional `tinypar` formatter.
@@ -226,7 +354,7 @@ pub fn resolve_auto_language(
     safe_fallback
 }
 
-fn pick_fallback_lang(candidates: &[&str], fallback: &str) -> String {
+pub fn pick_fallback_lang(candidates: &[&str], fallback: &str) -> String {
     let fb = fallback.trim();
     if let Some(exact) = candidates.iter().find(|c| c.eq_ignore_ascii_case(fb)) {
         return (*exact).to_string();
@@ -277,11 +405,7 @@ fn apply_events(
     changed
 }
 
-/// Runs a blocking live ASR recognition loop on the current worker thread.
-///
-/// When `lang_request` is `"auto"` (or empty), audio is buffered up to ~1.0 s (or until stop)
-/// so `tinylid` detects the language and the full opening buffer is then fed to `Session`
-/// without losing any opening words.
+/// Backward-compatible wrapper calling [`run_live_asr_worker_with_context`] without custom phrases.
 pub fn run_live_asr_worker(
     models: Arc<Models>,
     lid: Option<Arc<tinyasr::lid::Model>>,
@@ -292,11 +416,40 @@ pub fn run_live_asr_worker(
     stop_flag: Arc<AtomicBool>,
     on_update: impl Fn(TranscriptUpdate) + Send + 'static,
 ) -> Result<LiveAsrResult, String> {
+    run_live_asr_worker_with_context(
+        models,
+        lid,
+        lang_request,
+        pause_ms,
+        auto_period_on_pause,
+        Vec::new(),
+        audio_rx,
+        stop_flag,
+        on_update,
+    )
+}
+
+/// Runs a blocking live ASR recognition loop with optional context-biasing phrases (`Session::set_context_phrases`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_live_asr_worker_with_context(
+    models: Arc<Models>,
+    lid: Option<Arc<tinyasr::lid::Model>>,
+    lang_request: String,
+    pause_ms: u32,
+    auto_period_on_pause: bool,
+    context_phrases: Vec<String>,
+    audio_rx: Receiver<Vec<f32>>,
+    stop_flag: Arc<AtomicBool>,
+    on_update: impl Fn(TranscriptUpdate) + Send + 'static,
+) -> Result<LiveAsrResult, String> {
     let start = Instant::now();
     let candidates: Vec<&str> = models.langs();
     if candidates.is_empty() {
         return Err("В загруженной ASR-модели нет поддерживаемых языков.".to_string());
     }
+
+    let clean_phrases = sanitize_context_phrases(&context_phrases);
+    let phrase_refs: Vec<&str> = clean_phrases.iter().map(String::as_str).collect();
 
     let req_trimmed = lang_request.trim();
     let auto_mode = req_trimmed.is_empty() || req_trimmed.eq_ignore_ascii_case("auto");
@@ -320,6 +473,14 @@ pub fn run_live_asr_worker(
         }
     };
 
+    let build_session = |lang_code: &str| -> Result<Session<'_>, String> {
+        let mut s = Session::new(&models, lang_code, make_options())?;
+        if !phrase_refs.is_empty() {
+            s.set_context_phrases(&phrase_refs, 0.0);
+        }
+        Ok(s)
+    };
+
     let mut total_samples: u64 = 0;
     let mut committed_words: Vec<Word> = Vec::new();
     let mut partial_words: Vec<Word> = Vec::new();
@@ -331,7 +492,7 @@ pub fn run_live_asr_worker(
         None
     } else {
         let chosen = pick_fallback_lang(&candidates, req_trimmed);
-        let s = Session::new(&models, &chosen, make_options())?;
+        let s = build_session(&chosen)?;
         detected_lang = s.lang().to_string();
         Some(s)
     };
@@ -382,7 +543,7 @@ pub fn run_live_asr_worker(
                                 &candidates,
                                 default_fallback,
                             );
-                            let mut sess = Session::new(&models, &chosen, make_options())?;
+                            let mut sess = build_session(&chosen)?;
                             detected_lang = sess.lang().to_string();
                             let events = sess.push(&lid_buf);
                             lid_buf.clear();
@@ -438,7 +599,7 @@ pub fn run_live_asr_worker(
             &candidates,
             default_fallback,
         );
-        let mut sess = Session::new(&models, &chosen, make_options())?;
+        let mut sess = build_session(&chosen)?;
         detected_lang = sess.lang().to_string();
         let events = sess.push(&lid_buf);
         lid_buf.clear();
@@ -483,13 +644,15 @@ mod tests {
     }
 
     #[test]
-    fn join_words_respects_join_flag() {
+    fn join_words_respects_join_flag_and_paragraphs() {
         let words = vec![
             word("Привет,", false),
             word("мир", false),
             word("!", true),
+            word("\n\nНовая", false),
+            word("строка.", false),
         ];
-        assert_eq!(join_words(&words), "Привет, мир!");
+        assert_eq!(join_words(&words), "Привет, мир!\n\nНовая строка.");
 
         let cjk = vec![word("你", false), word("好", true), word("世界", true)];
         assert_eq!(join_words(&cjk), "你好世界");
@@ -498,7 +661,21 @@ mod tests {
     }
 
     #[test]
-    fn format_prompt_preset_handles_all_modes() {
+    fn sanitize_context_phrases_deduplicates_and_trims() {
+        let raw = vec![
+            "  Tauri  ".to_string(),
+            "tauri".to_string(),
+            "".to_string(),
+            "Playwright".to_string(),
+        ];
+        assert_eq!(
+            sanitize_context_phrases(&raw),
+            vec!["Tauri".to_string(), "Playwright".to_string()]
+        );
+    }
+
+    #[test]
+    fn format_prompt_preset_handles_all_modes_and_capitalization() {
         let src = "исправь баг с фокусом окна";
         assert_eq!(format_prompt_preset(src, None), src);
         assert_eq!(format_prompt_preset(src, Some("raw")), src);
@@ -511,8 +688,17 @@ mod tests {
         assert!(en_agent.contains("Task:"));
         assert!(en_agent.contains("fix the window focus bug"));
 
-        let noisy_ru = "Ну  ээ  исправь  типа  баг как бы быстро ";
-        assert_eq!(format_prompt_preset(noisy_ru, Some("short")), "исправь баг быстро");
+        let noisy_ru = "Ну,  короче,  исправь  типа  баг как бы быстро, пожалуйста.";
+        assert_eq!(
+            format_prompt_preset(noisy_ru, Some("short")),
+            "Исправь баг быстро, пожалуйста."
+        );
+
+        let trailing_filler = "Сделай сборку, ну.";
+        assert_eq!(
+            format_prompt_preset(trailing_filler, Some("short")),
+            "Сделай сборку."
+        );
 
         let noisy_en = "um  uh  fix  you know  the  build  please";
         assert_eq!(format_prompt_preset(noisy_en, Some("short")), "fix the build please");

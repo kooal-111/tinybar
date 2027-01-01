@@ -56,6 +56,101 @@ pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
     devices
 }
 
+/// Lists available desktop/system-audio loopback devices across platforms:
+/// - Windows: WASAPI render output endpoints (`cpal` 0.15 automatically sets `AUDCLNT_STREAMFLAGS_LOOPBACK`
+///   when opening an input stream on an `eRender` output device).
+/// - Linux: input sources matching `"monitor"` or `"loopback"` (falling back to all inputs if none match).
+/// - macOS: input devices with virtual loopback drivers (`BlackHole`, `Loopback`, `Soundflower`) placed first.
+pub fn list_loopback_devices() -> Vec<AudioDeviceInfo> {
+    #[cfg(windows)]
+    {
+        let host = cpal::default_host();
+        let default_name = host.default_output_device().and_then(|d| d.name().ok());
+        let mut devices = Vec::new();
+        let mut marked_default = false;
+
+        match host.output_devices() {
+            Ok(iter) => {
+                for device in iter {
+                    let Ok(name) = device.name() else {
+                        continue;
+                    };
+                    let is_default = if !marked_default {
+                        if let Some(ref def) = default_name {
+                            if &name == def {
+                                marked_default = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    devices.push(AudioDeviceInfo { name, is_default });
+                }
+            }
+            Err(err) => {
+                warn!("Не удалось перечислить устройства вывода звука (WASAPI Loopback): {err}");
+            }
+        }
+
+        devices.sort_by(|a, b| b.is_default.cmp(&a.is_default));
+        devices
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let all_inputs = list_input_devices();
+        let mut filtered: Vec<AudioDeviceInfo> = all_inputs
+            .iter()
+            .filter(|d| is_linux_loopback_name(&d.name))
+            .cloned()
+            .collect();
+
+        if filtered.is_empty() {
+            all_inputs
+        } else {
+            if !filtered.iter().any(|d| d.is_default) {
+                if let Some(first) = filtered.first_mut() {
+                    first.is_default = true;
+                }
+            }
+            filtered
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut inputs = list_input_devices();
+        inputs.sort_by(|a, b| {
+            let va = is_macos_virtual_loopback_name(&a.name);
+            let vb = is_macos_virtual_loopback_name(&b.name);
+            vb.cmp(&va).then_with(|| b.is_default.cmp(&a.is_default))
+        });
+        inputs
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        list_input_devices()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_loopback_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("monitor") || lower.contains("loopback")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_virtual_loopback_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("blackhole") || lower.contains("loopback") || lower.contains("soundflower")
+}
+
 /// Downmixes interleaved multi-channel PCM samples into mono `f32`.
 ///
 /// Trailing incomplete frames are ignored so every output sample averages a full frame.
@@ -258,11 +353,22 @@ pub struct DcBlocker {
 
 impl DcBlocker {
     pub fn new() -> Self {
+        Self::with_sample_rate(TARGET_SAMPLE_RATE)
+    }
+
+    /// Creates a DC blocker tuned to ~51 Hz corner frequency at `sample_rate`.
+    pub fn with_sample_rate(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000) as f32;
+        let pole = (1.0 - (2.0 * std::f32::consts::PI * 51.0 / sr)).clamp(0.90, 0.997);
         Self {
             prev_x: 0.0,
             prev_y: 0.0,
-            pole: 0.98,
+            pole,
         }
+    }
+
+    pub fn process(&mut self, samples: &mut [f32]) {
+        self.process_in_place(samples);
     }
 
     pub fn process_in_place(&mut self, samples: &mut [f32]) {
@@ -312,6 +418,146 @@ pub fn compute_rms_level(samples: &[f32]) -> f32 {
     (rms.sqrt() * 2.05).clamp(0.0, 1.0)
 }
 
+/// Number of real-time vocal harmonic bands emitted for the 60 FPS voice spectrum visualizer.
+pub const VOICE_SPECTRUM_BANDS: usize = 16;
+const SPECTRUM_WINDOW_LEN: usize = 512;
+
+/// Log-spaced center frequencies (Hz) spanning male/female F0 pitch, vowel formants, and sibilants.
+const VOICE_BAND_CENTERS_HZ: [f32; VOICE_SPECTRUM_BANDS] = [
+    125.0, 165.0, 215.0, 280.0, 365.0, 475.0, 615.0, 800.0, 1040.0, 1350.0, 1750.0, 2270.0,
+    2940.0, 3750.0, 4650.0, 5650.0,
+];
+
+/// Real-time perceptual voice telemetry computed directly on 16 kHz PCM frames with zero heap allocations.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct VoiceFrameMetrics {
+    pub level: f32,
+    pub peak: f32,
+    pub bands: [f32; VOICE_SPECTRUM_BANDS],
+}
+
+impl Default for VoiceFrameMetrics {
+    fn default() -> Self {
+        Self {
+            level: 0.0,
+            peak: 0.0,
+            bands: [0.0; VOICE_SPECTRUM_BANDS],
+        }
+    }
+}
+
+/// Appends new 16 kHz mono samples into a fixed 512-sample stack sliding window.
+#[inline]
+fn push_spectrum_ring(
+    ring: &mut [f32; SPECTRUM_WINDOW_LEN],
+    filled: &mut usize,
+    incoming: &[f32],
+) {
+    if incoming.is_empty() {
+        return;
+    }
+    if incoming.len() >= SPECTRUM_WINDOW_LEN {
+        let tail = &incoming[incoming.len() - SPECTRUM_WINDOW_LEN..];
+        for (dst, &src) in ring.iter_mut().zip(tail.iter()) {
+            *dst = if src.is_finite() { src } else { 0.0 };
+        }
+        *filled = SPECTRUM_WINDOW_LEN;
+        return;
+    }
+    let shift = incoming.len();
+    ring.copy_within(shift.., 0);
+    for (dst, &src) in ring[SPECTRUM_WINDOW_LEN - shift..]
+        .iter_mut()
+        .zip(incoming.iter())
+    {
+        *dst = if src.is_finite() { src } else { 0.0 };
+    }
+    *filled = (*filled + shift).min(SPECTRUM_WINDOW_LEN);
+}
+
+/// Computes normalized RMS level, peak envelope, and 16 Hann-windowed Goertzel vocal spectrum bands (`0.0..=1.0`).
+pub fn compute_voice_metrics(samples: &[f32]) -> VoiceFrameMetrics {
+    if samples.is_empty() {
+        return VoiceFrameMetrics::default();
+    }
+
+    let window = if samples.len() > SPECTRUM_WINDOW_LEN {
+        &samples[samples.len() - SPECTRUM_WINDOW_LEN..]
+    } else {
+        samples
+    };
+    let n = window.len();
+    if n < 16 {
+        let lvl = compute_rms_level(window);
+        return VoiceFrameMetrics {
+            level: lvl,
+            peak: lvl,
+            bands: [lvl * 0.35; VOICE_SPECTRUM_BANDS],
+        };
+    }
+
+    let mut sum_sq = 0.0_f64;
+    let mut peak_raw = 0.0_f32;
+    let mut clean = [0.0_f32; SPECTRUM_WINDOW_LEN];
+    let two_pi = 2.0 * std::f32::consts::PI;
+
+    for (i, &raw) in window.iter().enumerate() {
+        let s = if raw.is_finite() {
+            raw.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let abs_s = s.abs();
+        if abs_s > peak_raw {
+            peak_raw = abs_s;
+        }
+        sum_sq += (s as f64) * (s as f64);
+        clean[i] = s;
+    }
+
+    let rms_raw = (sum_sq / (n as f64)).sqrt() as f32;
+    if !rms_raw.is_finite() || rms_raw < 0.0008 {
+        return VoiceFrameMetrics::default();
+    }
+
+    let level = (rms_raw.sqrt() * 2.05).clamp(0.0, 1.0);
+    let peak = (peak_raw.sqrt() * 1.45).clamp(level, 1.0);
+    let sr = TARGET_SAMPLE_RATE as f32;
+
+    // Constant-Q (Q ≈ 3.8) Hann-windowed Goertzel bank:
+    // low pitch bands use up to 512 samples (~31 Hz resolution), while upper formant/sibilant
+    // bands use proportionally shorter tails (down to 32 samples = 2 ms) so there are zero
+    // frequency blind spots between log-spaced centers and consonant attacks respond instantly.
+    let mut bands = [0.0_f32; VOICE_SPECTRUM_BANDS];
+    for (b_idx, &freq) in VOICE_BAND_CENTERS_HZ.iter().enumerate() {
+        let nb = ((3.8 * sr / freq).round() as usize).clamp(32, n).min(n);
+        let slice = &clean[n - nb..n];
+        let inv_nb1 = 1.0 / ((nb.saturating_sub(1)).max(1) as f32);
+        let omega = two_pi * freq / sr;
+        let coeff = 2.0 * omega.cos();
+        let mut s1 = 0.0_f32;
+        let mut s2 = 0.0_f32;
+        for (i, &sample) in slice.iter().enumerate() {
+            let hann = 0.5 - 0.5 * (two_pi * (i as f32) * inv_nb1).cos();
+            let s0 = (sample * hann) + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        let norm = ((nb as f32) * 0.25).max(1.0);
+        let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+        let mag = power.sqrt() / norm;
+        let vocal_tilt = 1.0 + (freq / 720.0).sqrt() * 0.88;
+        let perceptual = ((mag * vocal_tilt * 3.4).max(0.0)).sqrt();
+        bands[b_idx] = if perceptual.is_finite() {
+            perceptual.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    VoiceFrameMetrics { level, peak, bands }
+}
+
 /// Send-safe wrapper around a `cpal::Stream` hosted on a dedicated control thread.
 pub struct AudioCapture {
     stop_tx: Option<Sender<()>>,
@@ -327,6 +573,15 @@ impl AudioCapture {
         chunk_tx: SyncSender<Vec<f32>>,
         level_cb: impl Fn(f32) + Send + 'static,
     ) -> Result<Self, String> {
+        Self::start_with_metrics(device_name, chunk_tx, move |m| level_cb(m.level))
+    }
+
+    /// Starts capturing mono 16 kHz `f32` chunks with 16-band real-time vocal spectrum telemetry (~30 Hz).
+    pub fn start_with_metrics(
+        device_name: Option<&str>,
+        chunk_tx: SyncSender<Vec<f32>>,
+        metrics_cb: impl Fn(VoiceFrameMetrics) + Send + 'static,
+    ) -> Result<Self, String> {
         let requested_device = device_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -339,7 +594,13 @@ impl AudioCapture {
         let thread = thread::Builder::new()
             .name("tinybar-audio-capture".to_string())
             .spawn(move || {
-                let res = run_capture_thread(requested_device.as_deref(), chunk_tx, level_cb, &ready_tx, stop_rx);
+                let res = run_capture_thread(
+                    requested_device.as_deref(),
+                    chunk_tx,
+                    metrics_cb,
+                    &ready_tx,
+                    stop_rx,
+                );
                 if let Err(err) = res {
                     error!("Ошибка потока захвата аудио: {err}");
                     let _ = ready_tx.send(Err(err));
@@ -359,6 +620,69 @@ impl AudioCapture {
             Err(_) => {
                 let _ = thread.join();
                 Err("Поток захвата аудио завершился неожиданно.".to_string())
+            }
+        }
+    }
+
+    /// Starts capturing mono 16 kHz `f32` chunks from desktop system audio (WASAPI Loopback on Windows,
+    /// monitor/virtual loopback source on Linux/macOS) and returns `(AudioCapture, resolved_device_name)`.
+    pub fn start_loopback(
+        device_name: Option<&str>,
+        tx: SyncSender<Vec<f32>>,
+        on_level: impl Fn(f32) + Send + 'static,
+    ) -> Result<(Self, String), String> {
+        Self::start_loopback_with_metrics(device_name, tx, move |m| on_level(m.level))
+    }
+
+    /// Starts desktop system audio loopback capture with 16-band real-time vocal spectrum telemetry (~30 Hz).
+    pub fn start_loopback_with_metrics(
+        device_name: Option<&str>,
+        tx: SyncSender<Vec<f32>>,
+        on_metrics: impl Fn(VoiceFrameMetrics) + Send + 'static,
+    ) -> Result<(Self, String), String> {
+        let requested_device = device_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let (ready_tx, ready_rx): (
+            SyncSender<Result<String, String>>,
+            Receiver<Result<String, String>>,
+        ) = mpsc::sync_channel(1);
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+        let thread = thread::Builder::new()
+            .name("tinybar-loopback-capture".to_string())
+            .spawn(move || {
+                let res = run_loopback_thread(
+                    requested_device.as_deref(),
+                    tx,
+                    on_metrics,
+                    &ready_tx,
+                    stop_rx,
+                );
+                if let Err(err) = res {
+                    error!("Ошибка потока захвата системного звука: {err}");
+                    let _ = ready_tx.send(Err(err));
+                }
+            })
+            .map_err(|err| format!("Не удалось запустить поток захвата системного звука: {err}"))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(resolved_name)) => Ok((
+                Self {
+                    stop_tx: Some(stop_tx),
+                    thread: Some(thread),
+                },
+                resolved_name,
+            )),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err("Поток захвата системного звука завершился неожиданно.".to_string())
             }
         }
     }
@@ -387,7 +711,7 @@ impl Drop for AudioCapture {
 fn run_capture_thread(
     device_name: Option<&str>,
     chunk_tx: SyncSender<Vec<f32>>,
-    level_cb: impl Fn(f32) + Send + 'static,
+    level_cb: impl Fn(VoiceFrameMetrics) + Send + 'static,
     ready_tx: &SyncSender<Result<(), String>>,
     stop_rx: Receiver<()>,
 ) -> Result<(), String> {
@@ -426,11 +750,13 @@ fn run_capture_thread(
         warn!("Ошибка аудиопотока cpal: {err}");
     };
 
-    let mut emit_every_frames = (TARGET_SAMPLE_RATE / 18) as usize;
+    let mut emit_every_frames = (TARGET_SAMPLE_RATE / 30) as usize;
     if emit_every_frames == 0 {
         emit_every_frames = 512;
     }
     let mut frames_acc: usize = 0;
+    let mut spec_ring = [0.0_f32; SPECTRUM_WINDOW_LEN];
+    let mut spec_filled: usize = 0;
 
     let stream = match sample_format {
         cpal::SampleFormat::F32 => {
@@ -449,6 +775,8 @@ fn run_capture_thread(
                         &level_cb,
                         &mut frames_acc,
                         emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
                     );
                 },
                 err_fn,
@@ -471,6 +799,8 @@ fn run_capture_thread(
                         &level_cb,
                         &mut frames_acc,
                         emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
                     );
                 },
                 err_fn,
@@ -493,6 +823,8 @@ fn run_capture_thread(
                         &level_cb,
                         &mut frames_acc,
                         emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
                     );
                 },
                 err_fn,
@@ -515,6 +847,8 @@ fn run_capture_thread(
                         &level_cb,
                         &mut frames_acc,
                         emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
                     );
                 },
                 err_fn,
@@ -537,6 +871,8 @@ fn run_capture_thread(
                         &level_cb,
                         &mut frames_acc,
                         emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
                     );
                 },
                 err_fn,
@@ -559,6 +895,8 @@ fn run_capture_thread(
                         &level_cb,
                         &mut frames_acc,
                         emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
                     );
                 },
                 err_fn,
@@ -584,6 +922,258 @@ fn run_capture_thread(
     Ok(())
 }
 
+fn run_loopback_thread(
+    device_name: Option<&str>,
+    chunk_tx: SyncSender<Vec<f32>>,
+    level_cb: impl Fn(VoiceFrameMetrics) + Send + 'static,
+    ready_tx: &SyncSender<Result<String, String>>,
+    stop_rx: Receiver<()>,
+) -> Result<(), String> {
+    let host = cpal::default_host();
+
+    #[cfg(windows)]
+    let (device, dev_name, supported_cfg) = {
+        let dev = match device_name {
+            Some(target) => host
+                .output_devices()
+                .map_err(|e| format!("Не удалось получить список устройств вывода звука: {e}"))?
+                .find(|d| d.name().ok().as_deref() == Some(target))
+                .ok_or_else(|| format!("Устройство вывода «{target}» не найдено."))?,
+            None => host
+                .default_output_device()
+                .ok_or_else(|| "Устройство вывода звука по умолчанию не найдено.".to_string())?,
+        };
+        let name = dev.name().unwrap_or_else(|_| "Динамики ПК".to_string());
+        let cfg = dev
+            .default_output_config()
+            .map_err(|e| format!("Не удалось получить параметры устройства вывода «{name}»: {e}"))?;
+        (dev, name, cfg)
+    };
+
+    #[cfg(not(windows))]
+    let (device, dev_name, supported_cfg) = {
+        let dev = match device_name {
+            Some(target) => host
+                .input_devices()
+                .map_err(|e| format!("Не удалось получить список аудиоустройств: {e}"))?
+                .find(|d| d.name().ok().as_deref() == Some(target))
+                .ok_or_else(|| format!("Loopback-устройство «{target}» не найдено."))?,
+            None => {
+                let preferred = list_loopback_devices()
+                    .into_iter()
+                    .next()
+                    .map(|d| d.name);
+                match preferred {
+                    Some(pref_name) => host
+                        .input_devices()
+                        .map_err(|e| format!("Не удалось получить список аудиоустройств: {e}"))?
+                        .find(|d| d.name().ok().as_deref() == Some(pref_name.as_str()))
+                        .or_else(|| host.default_input_device())
+                        .ok_or_else(|| {
+                            "Не найдено аудиоустройство для захвата системного звука.".to_string()
+                        })?,
+                    None => host.default_input_device().ok_or_else(|| {
+                        "Не найдено аудиоустройство для захвата системного звука.".to_string()
+                    })?,
+                }
+            }
+        };
+        let name = dev.name().unwrap_or_else(|_| "Loopback".to_string());
+        let cfg = dev.default_input_config().map_err(|e| {
+            format!("Не удалось получить параметры loopback-устройства «{name}»: {e}")
+        })?;
+        (dev, name, cfg)
+    };
+
+    let sample_format = supported_cfg.sample_format();
+    let channels = supported_cfg.channels() as usize;
+    let in_rate = supported_cfg.sample_rate().0;
+    let config: cpal::StreamConfig = supported_cfg.into();
+
+    info!(
+        device = %dev_name,
+        sample_rate = in_rate,
+        channels,
+        format = ?sample_format,
+        "Запуск захвата системного звука (Loopback)"
+    );
+
+    let err_fn = |err| {
+        warn!("Ошибка loopback-потока cpal: {err}");
+    };
+
+    let mut emit_every_frames = (TARGET_SAMPLE_RATE / 30) as usize;
+    if emit_every_frames == 0 {
+        emit_every_frames = 512;
+    }
+    let mut frames_acc: usize = 0;
+    let mut spec_ring = [0.0_f32; SPECTRUM_WINDOW_LEN];
+    let mut spec_filled: usize = 0;
+
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => {
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
+            device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    handle_loopback_samples(
+                        data,
+                        channels,
+                        |s| s,
+                        &mut resampler,
+                        &mut dc,
+                        &chunk_tx,
+                        &level_cb,
+                        &mut frames_acc,
+                        emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
+                    );
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
+            device.build_input_stream(
+                &config,
+                move |data: &[i16], _| {
+                    handle_loopback_samples(
+                        data,
+                        channels,
+                        |s| s as f32 / (i16::MAX as f32 + 1.0),
+                        &mut resampler,
+                        &mut dc,
+                        &chunk_tx,
+                        &level_cb,
+                        &mut frames_acc,
+                        emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
+                    );
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::I32 => {
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
+            device.build_input_stream(
+                &config,
+                move |data: &[i32], _| {
+                    handle_loopback_samples(
+                        data,
+                        channels,
+                        |s| s as f32 / (i32::MAX as f32 + 1.0),
+                        &mut resampler,
+                        &mut dc,
+                        &chunk_tx,
+                        &level_cb,
+                        &mut frames_acc,
+                        emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
+                    );
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
+            device.build_input_stream(
+                &config,
+                move |data: &[u16], _| {
+                    handle_loopback_samples(
+                        data,
+                        channels,
+                        |s| (s as f32 - 32_768.0) / 32_768.0,
+                        &mut resampler,
+                        &mut dc,
+                        &chunk_tx,
+                        &level_cb,
+                        &mut frames_acc,
+                        emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
+                    );
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::I8 => {
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
+            device.build_input_stream(
+                &config,
+                move |data: &[i8], _| {
+                    handle_loopback_samples(
+                        data,
+                        channels,
+                        |s| s as f32 / 128.0,
+                        &mut resampler,
+                        &mut dc,
+                        &chunk_tx,
+                        &level_cb,
+                        &mut frames_acc,
+                        emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
+                    );
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::U8 => {
+            let mut resampler = SincResampler::new(in_rate, TARGET_SAMPLE_RATE);
+            let mut dc = DcBlocker::new();
+            device.build_input_stream(
+                &config,
+                move |data: &[u8], _| {
+                    handle_loopback_samples(
+                        data,
+                        channels,
+                        |s| (s as f32 - 128.0) / 128.0,
+                        &mut resampler,
+                        &mut dc,
+                        &chunk_tx,
+                        &level_cb,
+                        &mut frames_acc,
+                        emit_every_frames,
+                        &mut spec_ring,
+                        &mut spec_filled,
+                    );
+                },
+                err_fn,
+                None,
+            )
+        }
+        other => {
+            return Err(format!(
+                "Неподдерживаемый формат устройства вывода звука: {other:?}"
+            ));
+        }
+    }
+    .map_err(|e| format!("Не удалось открыть поток захвата системного звука: {e}"))?;
+
+    stream
+        .play()
+        .map_err(|e| format!("Не удалось запустить захват системного звука: {e}"))?;
+
+    let _ = ready_tx.send(Ok(dev_name));
+    let _ = stop_rx.recv();
+    drop(stream);
+    info!("Захват системного звука остановлен");
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_samples<T: Copy>(
     data: &[T],
@@ -592,9 +1182,11 @@ fn handle_samples<T: Copy>(
     resampler: &mut SincResampler,
     dc_blocker: &mut DcBlocker,
     chunk_tx: &SyncSender<Vec<f32>>,
-    level_cb: &impl Fn(f32),
+    level_cb: &impl Fn(VoiceFrameMetrics),
     frames_acc: &mut usize,
     emit_every_frames: usize,
+    spec_ring: &mut [f32; SPECTRUM_WINDOW_LEN],
+    spec_filled: &mut usize,
 ) {
     if data.is_empty() {
         return;
@@ -608,13 +1200,53 @@ fn handle_samples<T: Copy>(
     let mut resampled = resampler.process(&mono);
     if !resampled.is_empty() {
         dc_blocker.process_in_place(&mut resampled);
+        push_spectrum_ring(spec_ring, spec_filled, &resampled);
         *frames_acc = frames_acc.saturating_add(resampled.len());
         if *frames_acc >= emit_every_frames {
             *frames_acc = 0;
-            let level = compute_rms_level(&resampled);
-            level_cb(level);
+            let win = &spec_ring[SPECTRUM_WINDOW_LEN - (*spec_filled).max(16).min(SPECTRUM_WINDOW_LEN)..];
+            level_cb(compute_voice_metrics(win));
         }
         // Non-blocking send so the real-time WASAPI callback never stalls.
+        let _ = chunk_tx.try_send(resampled);
+    }
+}
+
+/// Processes desktop loopback audio using standard stereo/multi-channel average downmixing
+/// (`downmix_to_mono_f32`) so hard-panned stereo sources remain balanced without distortion.
+#[allow(clippy::too_many_arguments)]
+fn handle_loopback_samples<T: Copy>(
+    data: &[T],
+    channels: usize,
+    to_f32: impl Fn(T) -> f32,
+    resampler: &mut SincResampler,
+    dc_blocker: &mut DcBlocker,
+    chunk_tx: &SyncSender<Vec<f32>>,
+    level_cb: &impl Fn(VoiceFrameMetrics),
+    frames_acc: &mut usize,
+    emit_every_frames: usize,
+    spec_ring: &mut [f32; SPECTRUM_WINDOW_LEN],
+    spec_filled: &mut usize,
+) {
+    if data.is_empty() {
+        return;
+    }
+
+    let mono = downmix_to_mono_f32(data, channels, to_f32);
+    if mono.is_empty() {
+        return;
+    }
+
+    let mut resampled = resampler.process(&mono);
+    if !resampled.is_empty() {
+        dc_blocker.process_in_place(&mut resampled);
+        push_spectrum_ring(spec_ring, spec_filled, &resampled);
+        *frames_acc = frames_acc.saturating_add(resampled.len());
+        if *frames_acc >= emit_every_frames {
+            *frames_acc = 0;
+            let win = &spec_ring[SPECTRUM_WINDOW_LEN - (*spec_filled).max(16).min(SPECTRUM_WINDOW_LEN)..];
+            level_cb(compute_voice_metrics(win));
+        }
         let _ = chunk_tx.try_send(resampled);
     }
 }
@@ -782,5 +1414,59 @@ mod tests {
         let bad = [f32::NAN, f32::INFINITY, 0.05];
         let lvl = compute_rms_level(&bad);
         assert!(lvl.is_finite() && (0.0..=1.0).contains(&lvl));
+    }
+
+    #[test]
+    fn loopback_device_name_classifiers_match_platform_drivers() {
+        assert!(is_linux_loopback_name("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor"));
+        assert!(is_linux_loopback_name("PulseAudio Loopback Source"));
+        assert!(!is_linux_loopback_name("USB Condenser Microphone"));
+
+        assert!(is_macos_virtual_loopback_name("BlackHole 2ch"));
+        assert!(is_macos_virtual_loopback_name("Rogue Amoeba Loopback Audio"));
+        assert!(is_macos_virtual_loopback_name("Soundflower (2ch)"));
+        assert!(!is_macos_virtual_loopback_name("MacBook Pro Microphone"));
+    }
+
+    #[test]
+    fn dc_blocker_with_sample_rate_and_process_alias_work() {
+        let mut dc = DcBlocker::with_sample_rate(48_000);
+        let mut samples = vec![0.4_f32; 8_000];
+        dc.process(&mut samples);
+        assert!(samples.last().copied().unwrap_or(1.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn voice_metrics_separates_low_vowel_and_high_sibilant_harmonics() {
+        let silence = compute_voice_metrics(&[0.0_f32; 512]);
+        assert_eq!(silence.level, 0.0);
+        assert_eq!(silence.bands, [0.0_f32; VOICE_SPECTRUM_BANDS]);
+
+        // 220 Hz fundamental vowel tone -> excites bands[2] (215 Hz) far above upper sibilant bands
+        let low_tone: Vec<f32> = (0..512)
+            .map(|i| 0.22 * (2.0 * std::f32::consts::PI * 220.0 * (i as f32) / 16_000.0).sin())
+            .collect();
+        let low_m = compute_voice_metrics(&low_tone);
+        assert!(low_m.level > 0.45, "low_m.level={}", low_m.level);
+        assert!(low_m.bands[2] > 0.55, "215 Hz band={}", low_m.bands[2]);
+        assert!(
+            low_m.bands[2] > low_m.bands[13] * 4.0,
+            "low band {} did not dominate high band {}",
+            low_m.bands[2],
+            low_m.bands[13]
+        );
+
+        // 3000 Hz sibilant tone -> excites bands[12] (2940 Hz) far above low fundamental bands
+        let high_tone: Vec<f32> = (0..512)
+            .map(|i| 0.18 * (2.0 * std::f32::consts::PI * 3_000.0 * (i as f32) / 16_000.0).sin())
+            .collect();
+        let high_m = compute_voice_metrics(&high_tone);
+        assert!(high_m.bands[12] > 0.55, "2940 Hz band={}", high_m.bands[12]);
+        assert!(
+            high_m.bands[12] > high_m.bands[2] * 4.0,
+            "high band {} did not dominate low band {}",
+            high_m.bands[12],
+            high_m.bands[2]
+        );
     }
 }

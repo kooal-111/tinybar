@@ -6,8 +6,8 @@ Only the latest release receives security fixes.
 
 | Version | Supported |
 | ------- | --------- |
-| `0.1.x` | Yes       |
-| `< 0.1` | No        |
+| `0.2.x` | Yes       |
+| `< 0.2` | No        |
 
 ## Reporting a Vulnerability
 
@@ -35,4 +35,4 @@ TinyBar is designed to run **100% locally** after optional model downloads:
 - **Download safety:** model filenames are validated as single path segments (rejecting traversal, separators, drive prefixes, and NUL bytes), gzip decompression is capped at **256 MiB**, and unpacked files are written atomically (`*.tmp` + `sync_all` + rename).
 - **Clipboard hygiene:** when clipboard restoration is enabled, TinyBar tracks the OS clipboard sequence number on Windows before restoring after auto-paste so newer items copied by the user are not overwritten.
 - **Restrictive WebView CSP:** configured in `src-tauri/tauri.conf.json` (`default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; script-src 'self'`).
-- **Unsigned binaries:** v0.1.0 release installers are not code-signed yet. Always verify downloads against `SHA256SUMS.txt` published with the release.
+- **Unsigned default builds:** default community release installers are unsigned unless code-signing certificates are configured (see `docs/CODE_SIGNING.md`). Always verify downloads against `SHA256SUMS.txt` published with the release; in-app updates via `tauri-plugin-updater` are verified with Ed25519 minisign signatures.

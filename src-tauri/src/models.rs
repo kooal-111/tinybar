@@ -1,4 +1,5 @@
-//! Model catalog, atomic gzip extraction, validation, and resumable downloader.
+//! Model catalog (123 packs: 37 ASR + 3 speech helpers + 1 Translate core + 82 Translate languages),
+//! SHA-256 & header integrity verification, atomic gzip extraction, and resumable downloader.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -12,13 +13,15 @@ use directories::ProjectDirs;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
 use crate::translator::base_lang_code;
 
 const ASR_BASE_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/";
-const TR_BASE_URL: &str = "https://raw.githubusercontent.com/dkaraush/tinytranslate/main/models/";
+/// Pinned to verified upstream commit so remote model digests remain reproducible.
+const TR_BASE_URL: &str = "https://raw.githubusercontent.com/dkaraush/tinytranslate/7a5531ca12c0712394664dd7dc9f94d888c9a6c5/models/";
 
 const STARTER_ASR_FILE: &str = "en-ru-uk.tzf";
 const VAD_FILE: &str = "silero_vad.onnx";
@@ -35,6 +38,8 @@ const READ_TIMEOUT_SECS: u64 = 90;
 pub struct ModelFileSpec {
     pub remote_url: String,
     pub local_name: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 /// Full catalog specification for a downloadable model pack.
@@ -105,9 +110,75 @@ pub fn validate_local_filename(name: &str) -> Result<(), String> {
     }
 }
 
+fn to_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Validates magic header and minimum structural size for known TinyASR / TinyTranslate model formats.
+fn verify_model_header(dst_path: &Path, header: &[u8], total_bytes: u64) -> Result<(), String> {
+    let ext = dst_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match ext.as_str() {
+        "ttpack" => {
+            if total_bytes < 64 || !header.starts_with(b"TTPACK") {
+                return Err(format!(
+                    "Файл модели повреждён (ожидался заголовок TTPACK): {}",
+                    dst_path.display()
+                ));
+            }
+        }
+        "tpar" => {
+            if total_bytes < 64 || !header.starts_with(b"TPAR") {
+                return Err(format!(
+                    "Файл модели повреждён (ожидался заголовок TPAR): {}",
+                    dst_path.display()
+                ));
+            }
+        }
+        "tzf" => {
+            if total_bytes < 1024 || !header.starts_with(b"TZF") {
+                return Err(format!(
+                    "Файл ASR-модели повреждён (ожидался заголовок TZF): {}",
+                    dst_path.display()
+                ));
+            }
+        }
+        "onnx" => {
+            if total_bytes < 1024 {
+                return Err(format!(
+                    "Файл ONNX-модели слишком мал или повреждён: {}",
+                    dst_path.display()
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Decompresses `gz_path` into a sibling `<dst_path>.tmp`, verifies non-empty output,
 /// fsyncs the file, and atomically renames it to `dst_path`.
 pub fn unpack_gzip_atomic(gz_path: &Path, dst_path: &Path) -> Result<u64, String> {
+    unpack_gzip_atomic_verified(gz_path, dst_path, None)
+}
+
+/// Decompresses `gz_path` into `<dst_path>.tmp`, computes SHA-256 on the fly, verifies
+/// binary format headers and optional `expected_sha256` BEFORE atomic rename.
+pub fn unpack_gzip_atomic_verified(
+    gz_path: &Path,
+    dst_path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<u64, String> {
     if let Some(parent) = dst_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -130,7 +201,9 @@ pub fn unpack_gzip_atomic(gz_path: &Path, dst_path: &Path) -> Result<u64, String
             format!("Не удалось создать временный файл {}: {e}", tmp_path.display())
         })?;
         let mut writer = BufWriter::with_capacity(UNPACK_BUF_SIZE, out_file);
+        let mut hasher = Sha256::new();
         let mut buf = vec![0u8; UNPACK_BUF_SIZE];
+        let mut header_sample = Vec::with_capacity(16);
         let mut total: u64 = 0;
         const MAX_UNPACKED_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB safety cap
 
@@ -141,6 +214,10 @@ pub fn unpack_gzip_atomic(gz_path: &Path, dst_path: &Path) -> Result<u64, String
             if n == 0 {
                 break;
             }
+            if header_sample.len() < 16 {
+                let take = (16 - header_sample.len()).min(n);
+                header_sample.extend_from_slice(&buf[..take]);
+            }
             total = total.saturating_add(n as u64);
             if total > MAX_UNPACKED_BYTES {
                 return Err(format!(
@@ -148,6 +225,7 @@ pub fn unpack_gzip_atomic(gz_path: &Path, dst_path: &Path) -> Result<u64, String
                     dst_path.display()
                 ));
             }
+            hasher.update(&buf[..n]);
             writer.write_all(&buf[..n]).map_err(|e| {
                 format!("Ошибка записи {}: {e}", tmp_path.display())
             })?;
@@ -158,6 +236,20 @@ pub fn unpack_gzip_atomic(gz_path: &Path, dst_path: &Path) -> Result<u64, String
                 "Распакованный файл пуст: {}",
                 dst_path.display()
             ));
+        }
+
+        verify_model_header(dst_path, &header_sample, total)?;
+
+        if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            let actual = to_lower_hex(&hasher.finalize());
+            if !actual.eq_ignore_ascii_case(exp) {
+                return Err(format!(
+                    "Контрольная сумма SHA-256 не совпала для {} (ожидалась {}, получена {}).",
+                    dst_path.display(),
+                    exp,
+                    actual
+                ));
+            }
         }
 
         writer
@@ -193,8 +285,6 @@ pub struct ModelManager {
 }
 
 impl ModelManager {
-    /// Opens the default per-user models directory (`%LOCALAPPDATA%\TinyBar\models` on Windows),
-    /// falling back to `./tinybar_models`.
     pub fn new_default() -> Result<Self, String> {
         let dir = ProjectDirs::from("dev", "tinybar", "TinyBar")
             .map(|p| p.data_local_dir().join("models"))
@@ -202,7 +292,6 @@ impl ModelManager {
         Self::new_at(dir)
     }
 
-    /// Opens a model manager rooted at `dir`, creating the directory if needed.
     pub fn new_at(dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&dir).map_err(|e| {
             format!("Не удалось создать папку моделей {}: {e}", dir.display())
@@ -217,7 +306,7 @@ impl ModelManager {
         &self.models_dir
     }
 
-    /// Returns the complete catalog of starter and optional ASR & translation packs.
+    /// Returns the complete 123-pack catalog (all 37 TinyASR `.tzf` packs + 3 helpers + TinyTranslate core + all 82 language packs).
     pub fn catalog() -> Vec<ModelPackSpec> {
         let mut packs = vec![
             ModelPackSpec {
@@ -233,6 +322,10 @@ impl ModelManager {
                 files: vec![ModelFileSpec {
                     remote_url: format!("{ASR_BASE_URL}en-ru-uk.tzf.gz"),
                     local_name: STARTER_ASR_FILE.to_string(),
+                    expected_sha256: Some(
+                        "78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69"
+                            .to_string(),
+                    ),
                 }],
             },
             ModelPackSpec {
@@ -247,6 +340,10 @@ impl ModelManager {
                 files: vec![ModelFileSpec {
                     remote_url: format!("{ASR_BASE_URL}silero_vad.onnx.gz"),
                     local_name: VAD_FILE.to_string(),
+                    expected_sha256: Some(
+                        "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+                            .to_string(),
+                    ),
                 }],
             },
             ModelPackSpec {
@@ -261,6 +358,10 @@ impl ModelManager {
                 files: vec![ModelFileSpec {
                     remote_url: format!("{ASR_BASE_URL}tinylid.bin.gz"),
                     local_name: LID_FILE.to_string(),
+                    expected_sha256: Some(
+                        "fd4535843d26625a3267b5ca269e145007c62188da718672930bb409653e64bc"
+                            .to_string(),
+                    ),
                 }],
             },
             ModelPackSpec {
@@ -275,42 +376,57 @@ impl ModelManager {
                 files: vec![ModelFileSpec {
                     remote_url: format!("{ASR_BASE_URL}tinypar.tpar.gz"),
                     local_name: PARA_FILE.to_string(),
+                    expected_sha256: Some(
+                        "0a1d94dd4580a67ba3a38946ff66681e2640bf02e411604410a12b6103896ac9"
+                            .to_string(),
+                    ),
                 }],
             },
         ];
 
-        // Additional verified TinyASR packs.
-        let optional_asr: &[(&str, &str, f64, &str)] = &[
-            ("fr-de", "ASR: FR / DE", 30.8, "Французский и немецкий"),
-            ("en-es-it-pt", "ASR: EN / ES / IT / PT", 30.7, "Английский, испанский, итальянский и португальский"),
-            ("pl-cs-sk", "ASR: PL / CS / SK", 30.3, "Польский, чешский и словацкий"),
-            ("nl-sv-no-da-is-af", "ASR: NL / SV / NO / DA / IS / AF", 36.5, "Нидерландский и скандинавские языки"),
-            ("bg-sr-hr-bs-sl-mk", "ASR: BG / SR / HR / BS / SL / MK", 35.1, "Южнославянские языки"),
-            ("tr-az", "ASR: TR / AZ", 29.9, "Турецкий и азербайджанский"),
-            ("zh", "ASR: ZH", 35.5, "Китайский (мандарин)"),
-            ("ja", "ASR: JA", 37.0, "Японский"),
-            ("ko", "ASR: KO", 36.0, "Корейский"),
-            ("ar", "ASR: AR", 29.8, "Арабский"),
-            ("he", "ASR: HE", 36.1, "Иврит"),
-            ("hi-mr-ur", "ASR: HI / MR / UR", 30.4, "Хинди, маратхи и урду"),
-            ("vi", "ASR: VI", 35.1, "Вьетнамский"),
-            ("id-ms", "ASR: ID / MS", 29.9, "Индонезийский и малайский"),
-            ("ro-sq", "ASR: RO / SQ", 35.1, "Румынский и албанский"),
-            ("hu-fi-et", "ASR: HU / FI / ET", 36.0, "Венгерский, финский и эстонский"),
-            ("kk-ky", "ASR: KK / KY", 36.0, "Казахский и кыргызский"),
-            ("uz", "ASR: UZ", 32.6, "Узбекский"),
-            ("be", "ASR: BE", 35.1, "Белорусский"),
-            ("el", "ASR: EL", 34.2, "Греческий"),
-            ("fa", "ASR: FA", 34.2, "Персидский"),
-            ("ka-hy", "ASR: KA / HY", 35.1, "Грузинский и армянский"),
-            ("lt-lv", "ASR: LT / LV", 35.1, "Литовский и латышский"),
-            ("th-lo", "ASR: TH / LO", 35.1, "Тайский и лаосский"),
-            ("yue", "ASR: YUE", 37.9, "Кантонский"),
+        // All remaining 36 TinyASR packs from upstream models.json (37 total ASR packs).
+        let optional_asr: &[(&str, &str, &[&str], f64, &str)] = &[
+            ("fr-de", "ASR: FR / DE", &["fr", "de"], 30.8, "Французский и немецкий"),
+            ("en-es-it-pt", "ASR: EN / ES / IT / PT", &["en", "es", "it", "pt"], 30.7, "Английский, испанский, итальянский и португальский"),
+            ("pl-cs-sk", "ASR: PL / CS / SK", &["pl", "cs", "sk"], 30.3, "Польский, чешский и словацкий"),
+            ("nl-sv-no-da-is-af", "ASR: NL / SV / NO / DA / IS / AF", &["nl", "sv", "no", "nb", "nn", "da", "is", "af"], 36.5, "Нидерландский, скандинавские языки и африкаанс"),
+            ("bg-sr-hr-bs-sl-mk", "ASR: BG / SR / HR / BS / SL / MK", &["bg", "sr", "hr", "bs", "sl", "mk"], 35.1, "Южнославянские языки"),
+            ("tr-az", "ASR: TR / AZ", &["tr", "az"], 29.9, "Турецкий и азербайджанский"),
+            ("zh", "ASR: ZH", &["zh"], 35.5, "Китайский (мандарин)"),
+            ("ja", "ASR: JA", &["ja"], 37.0, "Японский"),
+            ("ko", "ASR: KO", &["ko"], 36.0, "Корейский"),
+            ("yue", "ASR: YUE", &["yue"], 37.9, "Кантонский"),
+            ("ar", "ASR: AR", &["ar"], 29.8, "Арабский (все основные диалекты)"),
+            ("fa", "ASR: FA", &["fa"], 34.2, "Персидский / Фарси"),
+            ("he", "ASR: HE", &["he"], 36.1, "Иврит"),
+            ("am", "ASR: AM", &["am"], 33.4, "Амхарский"),
+            ("ku", "ASR: KU", &["ku"], 33.5, "Курдский (курманджи и сорани)"),
+            ("hi-mr-ur", "ASR: HI / MR / UR", &["hi", "mr", "ur"], 30.4, "Хинди, маратхи и урду"),
+            ("bn", "ASR: BN", &["bn"], 33.2, "Бенгальский"),
+            ("gu-bn-pa-si-or-as", "ASR: GU / PA / SI / OR / AS", &["gu", "bn", "pa", "si", "or", "as"], 35.8, "Гуджарати, панджаби, сингальский, ория и ассамский"),
+            ("ta-te-kn-ml", "ASR: TA / TE / KN / ML", &["ta", "te", "kn", "ml"], 35.4, "Тамильский, телугу, каннада и малаялам"),
+            ("vi", "ASR: VI", &["vi"], 35.1, "Вьетнамский"),
+            ("id-ms", "ASR: ID / MS", &["id", "ms"], 29.9, "Индонезийский и малайский"),
+            ("th-lo", "ASR: TH / LO", &["th", "lo"], 35.1, "Тайский и лаосский"),
+            ("my", "ASR: MY", &["my"], 34.0, "Бирманский"),
+            ("en-km", "ASR: EN / KM", &["km", "en"], 33.8, "Кхмерский и английский"),
+            ("ro-sq", "ASR: RO / SQ", &["ro", "sq"], 35.1, "Румынский и албанский"),
+            ("hu-fi-et", "ASR: HU / FI / ET", &["hu", "fi", "et"], 36.0, "Венгерский, финский и эстонский"),
+            ("el", "ASR: EL", &["el"], 34.2, "Греческий"),
+            ("be", "ASR: BE", &["be"], 35.1, "Белорусский"),
+            ("lt-lv", "ASR: LT / LV", &["lt", "lv"], 35.1, "Литовский и латышский"),
+            ("uz", "ASR: UZ", &["uz"], 32.6, "Узбекский (латиница и кириллица)"),
+            ("kk-ky", "ASR: KK / KY", &["kk", "ky"], 36.0, "Казахский и киргизский"),
+            ("tg", "ASR: TG", &["tg"], 33.5, "Таджикский"),
+            ("tk", "ASR: TK", &["tk"], 33.5, "Туркменский"),
+            ("mn", "ASR: MN", &["mn"], 33.8, "Монгольский"),
+            ("tt-ba", "ASR: TT / BA", &["tt", "ba"], 34.6, "Татарский и башкирский"),
+            ("ka-hy", "ASR: KA / HY", &["ka", "hy"], 35.1, "Грузинский и армянский"),
         ];
 
-        for (slug, name, size_mb, desc) in optional_asr {
+        for (slug, name, langs_slice, size_mb, desc) in optional_asr {
             let id = format!("asr_{}", slug.replace('-', "_"));
-            let langs = slug.split('-').map(|s| s.to_string()).collect();
+            let langs = langs_slice.iter().map(|s| (*s).to_string()).collect();
             packs.push(ModelPackSpec {
                 id,
                 name: (*name).to_string(),
@@ -323,11 +439,12 @@ impl ModelManager {
                 files: vec![ModelFileSpec {
                     remote_url: format!("{ASR_BASE_URL}{slug}.tzf.gz"),
                     local_name: format!("{slug}.tzf"),
+                    expected_sha256: None,
                 }],
             });
         }
 
-        // TinyTranslate shared core.
+        // TinyTranslate shared core (pinned SHA-256).
         packs.push(ModelPackSpec {
             id: "tr_core".to_string(),
             name: "Переводчик: ядро".to_string(),
@@ -340,37 +457,113 @@ impl ModelManager {
             files: vec![ModelFileSpec {
                 remote_url: format!("{TR_BASE_URL}core.ttpack.gz"),
                 local_name: TR_CORE_FILE.to_string(),
+                expected_sha256: Some(
+                    "2cc9aa2b5a71791b7abc46d939a826d4b9138fbefb9d4973a119be2f41370c9a".to_string(),
+                ),
             }],
         });
 
-        // Starter + optional TinyTranslate language packs.
+        // All 81 TinyTranslate language packs from upstream models.json (covering all 82+ regional locales).
         let tr_langs: &[(&str, &str, bool, f64)] = &[
-            ("ru", "Русский", true, 10.0),
-            ("en", "Английский", true, 10.0),
-            ("uk", "Украинский", false, 10.0),
-            ("de", "Немецкий", false, 10.0),
-            ("fr", "Французский", false, 10.0),
-            ("es", "Испанский", false, 10.0),
-            ("it", "Итальянский", false, 10.0),
-            ("pt", "Португальский", false, 10.0),
-            ("pl", "Польский", false, 10.0),
-            ("cs", "Чешский", false, 10.0),
-            ("nl", "Нидерландский", false, 10.0),
-            ("tr", "Турецкий", false, 10.0),
-            ("zh", "Китайский", false, 10.0),
-            ("ja", "Японский", false, 10.0),
-            ("ko", "Корейский", false, 10.0),
-            ("ar", "Арабский", false, 10.0),
-            ("he", "Иврит", false, 10.0),
-            ("vi", "Вьетнамский", false, 10.0),
-            ("id", "Индонезийский", false, 10.0),
-            ("fa", "Персидский", false, 10.0),
-            ("ro", "Румынский", false, 10.0),
-            ("sr", "Сербский", false, 10.0),
-            ("uz", "Узбекский", false, 10.0),
+            ("ru", "Русский", true, 16.2),
+            ("en", "Английский", true, 16.0),
+            ("uk", "Украинский", false, 17.0),
+            ("be", "Белорусский", false, 17.0),
+            ("de", "Немецкий", false, 17.0),
+            ("fr", "Французский", false, 17.0),
+            ("es", "Испанский", false, 17.0),
+            ("pt", "Португальский", false, 17.0),
+            ("it", "Итальянский", false, 17.0),
+            ("zh", "Китайский", false, 17.2),
+            ("yue", "Кантонский", false, 17.2),
+            ("ja", "Японский", false, 17.1),
+            ("ko", "Корейский", false, 17.1),
+            ("tr", "Турецкий", false, 17.0),
+            ("ar", "Арабский", false, 17.1),
+            ("fa", "Персидский", false, 17.0),
+            ("he", "Иврит", false, 17.0),
+            ("pl", "Польский", false, 17.0),
+            ("cs", "Чешский", false, 17.0),
+            ("sk", "Словацкий", false, 17.0),
+            ("nl", "Нидерландский", false, 17.0),
+            ("sv", "Шведский", false, 17.0),
+            ("no", "Норвежский", false, 17.0),
+            ("da", "Датский", false, 17.0),
+            ("fi", "Финский", false, 17.0),
+            ("is", "Исландский", false, 17.0),
+            ("hu", "Венгерский", false, 17.0),
+            ("ro", "Румынский", false, 17.0),
+            ("bg", "Болгарский", false, 17.0),
+            ("sr", "Сербский", false, 17.0),
+            ("hr", "Хорватский", false, 17.0),
+            ("bs", "Боснийский", false, 17.0),
+            ("sl", "Словенский", false, 17.0),
+            ("mk", "Македонский", false, 17.0),
+            ("el", "Греческий", false, 17.0),
+            ("lt", "Литовский", false, 17.0),
+            ("lv", "Латышский", false, 17.0),
+            ("et", "Эстонский", false, 17.0),
+            ("sq", "Албанский", false, 17.0),
+            ("ca", "Каталанский", false, 17.0),
+            ("gl", "Галисийский", false, 17.0),
+            ("cy", "Валлийский", false, 17.0),
+            ("mt", "Мальтийский", false, 17.0),
+            ("af", "Африкаанс", false, 17.0),
+            ("kk", "Казахский", false, 17.0),
+            ("uz", "Узбекский", false, 17.0),
+            ("ky", "Киргизский", false, 17.0),
+            ("tg", "Таджикский", false, 17.0),
+            ("tk", "Туркменский", false, 17.0),
+            ("az", "Азербайджанский", false, 17.0),
+            ("hy", "Армянский", false, 17.0),
+            ("ka", "Грузинский", false, 17.0),
+            ("tt", "Татарский", false, 17.0),
+            ("ba", "Башкирский", false, 17.0),
+            ("mn", "Монгольский", false, 17.0),
+            ("hi", "Хинди", false, 17.0),
+            ("bn", "Бенгальский", false, 17.0),
+            ("ur", "Урду", false, 17.0),
+            ("pa", "Панджаби", false, 17.0),
+            ("gu", "Гуджарати", false, 17.0),
+            ("mr", "Маратхи", false, 17.0),
+            ("ta", "Тамильский", false, 17.0),
+            ("te", "Телугу", false, 17.0),
+            ("kn", "Каннада", false, 17.0),
+            ("ml", "Малаялам", false, 17.0),
+            ("or", "Ория", false, 17.0),
+            ("as", "Ассамский", false, 17.0),
+            ("si", "Сингальский", false, 17.0),
+            ("ne", "Непальский", false, 17.0),
+            ("vi", "Вьетнамский", false, 17.0),
+            ("id", "Индонезийский", false, 17.0),
+            ("ms", "Малайский", false, 17.0),
+            ("th", "Тайский", false, 17.0),
+            ("lo", "Лаосский", false, 17.0),
+            ("km", "Кхмерский", false, 17.0),
+            ("my", "Бирманский", false, 17.0),
+            ("tl", "Тагальский / Филиппинский", false, 17.0),
+            ("jv", "Яванский", false, 17.0),
+            ("am", "Амхарский", false, 17.0),
+            ("ku", "Курдский", false, 17.0),
+            ("ps", "Пушту", false, 17.0),
+            ("so", "Сомалийский", false, 17.0),
         ];
 
         for (code, label, starter, size_mb) in tr_langs {
+            let (sha_emb, sha_in, sha_out) = match *code {
+                "en" => (
+                    Some("66ab41e23f772ad1ef1215c373d822c4066f79dbf778d64371a3cfb05c2e96e7".to_string()),
+                    Some("b30be5c10c32ccf21616d0eabb28e008ea3539e1d3b98421f195008776bd211b".to_string()),
+                    Some("705733907fa68270a3f83ee4c8308050eafd3c6c4b67d08819111dba028c0168".to_string()),
+                ),
+                "ru" => (
+                    Some("ce67b4c66ee0ca4bb98ef5188534849d27f5802efb6aee958be1176442cd5fe0".to_string()),
+                    Some("c55ef0fa6ece29f7b5fc34d498dceb506f888c2e7834925ddf7b19ed05e0f8a5".to_string()),
+                    Some("1bc48625a2e6e245491096a8cc566f0f0f84e1990beebeee82eb251f36796fa8".to_string()),
+                ),
+                _ => (None, None, None),
+            };
+
             packs.push(ModelPackSpec {
                 id: format!("tr_{code}"),
                 name: format!("Перевод: {} ({})", label, code.to_ascii_uppercase()),
@@ -384,14 +577,17 @@ impl ModelManager {
                     ModelFileSpec {
                         remote_url: format!("{TR_BASE_URL}{code}.ttpack.gz"),
                         local_name: format!("{code}.ttpack"),
+                        expected_sha256: sha_emb,
                     },
                     ModelFileSpec {
                         remote_url: format!("{TR_BASE_URL}{code}_in.ttpack.gz"),
                         local_name: format!("{code}_in.ttpack"),
+                        expected_sha256: sha_in,
                     },
                     ModelFileSpec {
                         remote_url: format!("{TR_BASE_URL}{code}_out.ttpack.gz"),
                         local_name: format!("{code}_out.ttpack"),
+                        expected_sha256: sha_out,
                     },
                 ],
             });
@@ -412,7 +608,6 @@ impl ModelManager {
         !spec.files.is_empty() && spec.files.iter().all(|f| self.is_file_installed(&f.local_name))
     }
 
-    /// Returns all catalog packs annotated with current installation state.
     pub fn list_packs(&self) -> Vec<ModelPackInfo> {
         Self::catalog()
             .into_iter()
@@ -432,7 +627,6 @@ impl ModelManager {
             .collect()
     }
 
-    /// Returns `true` when every starter pack (`asr_en_ru_uk`, VAD, LID, Para, `tr_core`, `tr_ru`, `tr_en`) is installed.
     pub fn is_starter_ready(&self) -> bool {
         Self::catalog()
             .iter()
@@ -440,7 +634,6 @@ impl ModelManager {
             .all(|p| self.is_pack_installed(p))
     }
 
-    /// Resolves `(asr_tzf, vad_onnx, opt_tinypar)` for `lang`, preferring `en-ru-uk.tzf` when matching.
     pub fn asr_pack_for_lang(&self, lang: &str) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
         if !self.is_file_installed(VAD_FILE) {
             return None;
@@ -477,21 +670,34 @@ impl ModelManager {
         Some((self.models_dir.join(&file.local_name), vad_path, para_path))
     }
 
-    /// Returns the path to `tinylid.bin` if installed and non-empty.
     pub fn lid_model_path(&self) -> Option<PathBuf> {
         self.is_file_installed(LID_FILE)
             .then(|| self.models_dir.join(LID_FILE))
     }
 
-    /// Resolves `(core, src_emb, src_in, tgt_emb, tgt_out)` for a translation pair,
-    /// normalizing BCP-47 locales (e.g. `"en-GB"` -> `"en"`).
     pub fn tr_files_for_pair(
         &self,
         src: &str,
         tgt: &str,
     ) -> Option<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf)> {
-        let src_code = base_lang_code(src).to_ascii_lowercase();
-        let tgt_code = base_lang_code(tgt).to_ascii_lowercase();
+        let src_code = match base_lang_code(src).to_ascii_lowercase().as_str() {
+            "in" => "id".to_string(),
+            "iw" => "he".to_string(),
+            "nb" | "nn" => "no".to_string(),
+            "fil" => "tl".to_string(),
+            "ory" => "or".to_string(),
+            "kmr" => "ku".to_string(),
+            other => other.to_string(),
+        };
+        let tgt_code = match base_lang_code(tgt).to_ascii_lowercase().as_str() {
+            "in" => "id".to_string(),
+            "iw" => "he".to_string(),
+            "nb" | "nn" => "no".to_string(),
+            "fil" => "tl".to_string(),
+            "ory" => "or".to_string(),
+            "kmr" => "ku".to_string(),
+            other => other.to_string(),
+        };
         if src_code.is_empty() || tgt_code.is_empty() {
             return None;
         }
@@ -527,7 +733,6 @@ impl ModelManager {
         self.cancel_flag.store(false, Ordering::SeqCst);
     }
 
-    /// Downloads and atomically unpacks all missing files belonging to `pack_id`.
     pub async fn download_pack(
         &self,
         pack_id: &str,
@@ -541,7 +746,6 @@ impl ModelManager {
         self.download_spec(&spec, &progress_cb).await
     }
 
-    /// Downloads all missing starter packs in catalog order.
     pub async fn download_starter_packs(
         &self,
         progress_cb: impl Fn(DownloadProgress) + Send + Sync + 'static,
@@ -592,7 +796,7 @@ impl ModelManager {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .read_timeout(Duration::from_secs(READ_TIMEOUT_SECS))
-            .user_agent("TinyBar/0.1")
+            .user_agent("TinyBar/0.2")
             .build()
             .map_err(|e| format!("Не удалось создать HTTP-клиент: {e}"))?;
 
@@ -743,7 +947,6 @@ impl ModelManager {
                 }
 
                 file_downloaded = file_downloaded.saturating_add(chunk.len() as u64);
-                // Throttle UI progress callbacks (~256 KiB).
                 if file_downloaded.saturating_sub(last_reported_bytes) >= 262_144
                     || file_downloaded >= file_total
                 {
@@ -803,8 +1006,13 @@ impl ModelManager {
 
             let part_for_unpack = part_path.clone();
             let dst_for_unpack = dst_path.clone();
+            let expected_hash = file_spec.expected_sha256.clone();
             let unpack_res = tokio::task::spawn_blocking(move || {
-                unpack_gzip_atomic(&part_for_unpack, &dst_for_unpack)
+                unpack_gzip_atomic_verified(
+                    &part_for_unpack,
+                    &dst_for_unpack,
+                    expected_hash.as_deref(),
+                )
             })
             .await;
 
@@ -812,10 +1020,10 @@ impl ModelManager {
 
             match unpack_res {
                 Ok(Ok(bytes)) => {
-                    debug!(pack = %spec.id, file = %file_spec.local_name, bytes, "unpacked model file");
+                    debug!(pack = %spec.id, file = %file_spec.local_name, bytes, "unpacked & verified model file");
                 }
                 Ok(Err(e)) => {
-                    warn!(pack = %spec.id, error = %e, "unpack failed");
+                    warn!(pack = %spec.id, error = %e, "unpack or hash verification failed");
                     progress_cb(DownloadProgress {
                         pack_id: spec.id.clone(),
                         downloaded_bytes: file_downloaded,
@@ -854,7 +1062,6 @@ impl ModelManager {
         Ok(())
     }
 
-    /// Removes all local files (plus any leftover `.part`/`.tmp` files) belonging to `pack_id`.
     pub fn delete_pack(&self, pack_id: &str) -> Result<(), String> {
         let spec = Self::catalog()
             .into_iter()
@@ -923,44 +1130,70 @@ mod tests {
     }
 
     #[test]
-    fn unpack_gzip_atomic_roundtrip_and_rejects_empty() {
-        let dir = temp_dir("tinybar_unpack");
-        let payload = b"TinyBar atomic gzip payload 12345";
-        let gz_path = dir.join("sample.bin.gz");
-        let dst_path = dir.join("sample.bin");
+    fn unpack_gzip_atomic_verifies_sha256_and_ttpack_header() {
+        let dir = temp_dir("tinybar_unpack_v2");
+        let mut payload = b"TTPACK03_valid_header_padding_".to_vec();
+        payload.resize(128, b'X');
+        let mut hasher = Sha256::new();
+        hasher.update(&payload);
+        let good_sha = to_lower_hex(&hasher.finalize());
+
+        let gz_path = dir.join("sample.ttpack.gz");
+        let dst_path = dir.join("sample.ttpack");
 
         {
             let file = File::create(&gz_path).expect("create gz");
             let mut enc = GzEncoder::new(file, Compression::default());
-            enc.write_all(payload).expect("write gz");
+            enc.write_all(&payload).expect("write gz");
             enc.finish().expect("finish gz");
         }
 
-        let written = unpack_gzip_atomic(&gz_path, &dst_path).expect("unpack valid gz");
+        // Wrong SHA-256 must be rejected before rename
+        let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+        assert!(unpack_gzip_atomic_verified(&gz_path, &dst_path, Some(bad_sha)).is_err());
+        assert!(!dst_path.exists());
+        assert!(!dir.join("sample.ttpack.tmp").exists());
+
+        // Matching SHA-256 + valid TTPACK header succeeds
+        let written =
+            unpack_gzip_atomic_verified(&gz_path, &dst_path, Some(&good_sha)).expect("unpack ok");
         assert_eq!(written, payload.len() as u64);
         assert_eq!(fs::read(&dst_path).expect("read dst"), payload);
-        assert!(!dir.join("sample.bin.tmp").exists());
 
-        // Empty gzip payload must fail cleanly and leave no temp file behind.
-        let empty_gz = dir.join("empty.bin.gz");
-        let empty_dst = dir.join("empty.bin");
+        // Corrupt TTPACK magic must fail
+        let bad_gz = dir.join("corrupt.ttpack.gz");
+        let bad_dst = dir.join("corrupt.ttpack");
         {
-            let file = File::create(&empty_gz).expect("create empty gz");
-            let enc = GzEncoder::new(file, Compression::default());
-            enc.finish().expect("finish empty gz");
+            let file = File::create(&bad_gz).expect("create bad gz");
+            let mut enc = GzEncoder::new(file, Compression::default());
+            enc.write_all(&[b'B'; 128]).expect("write bad");
+            enc.finish().expect("finish bad");
         }
-        assert!(unpack_gzip_atomic(&empty_gz, &empty_dst).is_err());
-        assert!(!empty_dst.exists());
-        assert!(!dir.join("empty.bin.tmp").exists());
+        assert!(unpack_gzip_atomic_verified(&bad_gz, &bad_dst, None).is_err());
+        assert!(!bad_dst.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn base_lang_code_normalization_works_for_model_lookup() {
-        assert_eq!(base_lang_code("en-GB"), "en");
-        assert_eq!(base_lang_code("zh-Hant"), "zh");
-        assert_eq!(base_lang_code("uk_UA"), "uk");
+    fn catalog_covers_all_82_translate_and_37_asr_packs() {
+        let cat = ModelManager::catalog();
+        let tr_langs = cat.iter().filter(|p| p.kind == "translate_lang").count();
+        let asr_packs = cat.iter().filter(|p| p.kind == "asr").count();
+        assert_eq!(tr_langs, 82, "expected all 82 tinytranslate language packs");
+        assert_eq!(asr_packs, 37, "expected all 37 tinyasr packs");
+        assert_eq!(cat.len(), 123);
+
+        // Every starter file must carry a pinned SHA-256 digest
+        for p in cat.iter().filter(|p| p.starter) {
+            for f in &p.files {
+                assert!(
+                    f.expected_sha256.as_deref().is_some_and(|h| h.len() == 64),
+                    "starter file {} missing 64-char SHA-256",
+                    f.local_name
+                );
+            }
+        }
     }
 
     #[test]

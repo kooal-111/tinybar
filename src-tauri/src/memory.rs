@@ -402,10 +402,18 @@ mod tests {
         let (asr_models, lid) = rt.get_or_load_asr("auto", 2).expect("load ASR + LID");
         assert!(lid.is_some());
 
-        let _sess_ru =
+        let mut sess_ru =
             tinyasr::Session::new(&asr_models, "ru", tinyasr::Options::default()).expect("ru session");
+        sess_ru.set_context_phrases(&["TinyBar", "Tauri", "TypeScript", "Playwright"], 0.0);
         let _sess_en =
             tinyasr::Session::new(&asr_models, "en", tinyasr::Options::default()).expect("en session");
+
+        // Verify Transcription + context biasing on real models
+        let mut file_tr = tinyasr::Transcription::new(&asr_models, "ru", 2).expect("ru file transcription");
+        file_tr.set_context_phrases(&["TinyBar", "Symphonia"], 0.0);
+        file_tr.push(&vec![0.0_f32; 8_000]);
+        file_tr.finish();
+        let _ = file_tr.count();
 
         let tr_ru_en = rt.get_or_load_translator("ru", "en", 2).expect("load ru->en");
         let _tr_en_ru = rt.get_or_load_translator("en", "ru", 2).expect("load en->ru");

@@ -1,16 +1,33 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import FirstRunBanner from '../components/FirstRunBanner';
 import HistoryView from '../components/HistoryView';
+import MediaScreenView from '../components/MediaScreenView';
 import PromptStudio from '../components/PromptStudio';
 import SettingsModelsView from '../components/SettingsModelsView';
 import TranslatorView from '../components/TranslatorView';
 import {
+  BoltRamIcon,
+  CloseIcon,
+  HistoryClockIcon,
+  LaptopSystemIcon,
+  MediaWaveIcon,
+  MicIcon,
+  MoonIcon,
+  SlidersIcon,
+  SunIcon,
+  TranslateIcon,
+  UploadFileIcon,
+} from '../components/ui/Icons';
+import {
   cancelDownload,
   downloadStarterPacks,
+  extractErrorMessage,
   getHotkeyStatuses,
   getRamStatus,
   getSettings,
   isStarterReady,
+  isSupportedMediaPath,
+  isTauri,
   listenEvent,
   listModels,
   saveSettings,
@@ -26,6 +43,7 @@ import type {
   MainTab,
   ModelPackInfo,
   RamStatus,
+  ThemeMode,
 } from '../types';
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -34,19 +52,28 @@ const DEFAULT_SETTINGS: AppSettings = {
   dictation_mode: 'toggle',
   pause_ms: 2000,
   auto_period_on_pause: false,
+  vocab_enabled: true,
+  custom_vocab: [],
   mic_device: null,
+  loopback_device: null,
   cpu_threads: 8,
   idle_unload_minutes: 5,
   restore_clipboard: true,
   autostart: false,
-  default_src_lang: 'ru',
+  sound_cues: true,
+  default_src_lang: 'auto',
   default_tgt_lang: 'en',
   translate_beam: 4,
   translate_is_html: true,
+  translate_auto: true,
+  subtitles_src_lang: 'en',
+  subtitles_tgt_lang: 'ru',
   hotkeys: {
     quick_dictate: 'Alt+Space',
     quick_dictate_en: 'Alt+Shift+D',
     translate_selection: 'Alt+T',
+    ocr_capture: 'Alt+Shift+T',
+    live_subtitles: 'Alt+Shift+S',
     open_studio: 'Alt+Shift+Space',
   },
 };
@@ -55,25 +82,40 @@ const DEFAULT_RAM: RamStatus = {
   models_loaded: false,
   loaded_asr_packs: [],
   loaded_tr_pairs: [],
-  process_ram_mb: 29,
+  process_ram_mb: 30,
   idle_seconds: 0,
 };
+
+const NAV_ITEMS: Array<{
+  id: MainTab;
+  label: string;
+  hint: string;
+  Icon: typeof MicIcon;
+}> = [
+  { id: 'studio', label: 'Промпт-студия', hint: '^1', Icon: MicIcon },
+  { id: 'translate', label: 'Переводчик (82)', hint: '^2', Icon: TranslateIcon },
+  { id: 'media', label: 'Файлы и экран', hint: '^3', Icon: MediaWaveIcon },
+  { id: 'history', label: 'История', hint: '^4', Icon: HistoryClockIcon },
+  { id: 'settings', label: 'Модели и настройки', hint: '^5', Icon: SlidersIcon },
+];
+
+const THEME_CYCLE: ThemeMode[] = ['system', 'dark', 'light'];
+
+function themeLabelRu(mode: ThemeMode): string {
+  switch (mode) {
+    case 'dark':
+      return 'Тёмная (Obsidian Glass)';
+    case 'light':
+      return 'Светлая (Frosted Pearl)';
+    default:
+      return 'Системная тема';
+  }
+}
 
 function AppIcon() {
   return (
     <span className="app-icon" aria-hidden="true">
-      <svg
-        width="11"
-        height="11"
-        viewBox="0 0 16 16"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-      >
-        <rect x="5" y="2" width="6" height="8" rx="3" />
-        <path d="M3 8a5 5 0 0 0 10 0M8 13v2" />
-      </svg>
+      <MicIcon size={12} />
     </span>
   );
 }
@@ -88,9 +130,21 @@ export default function MainWindow() {
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgressEvent | null>(null);
   const [starterDownloading, setStarterDownloading] = useState<boolean>(false);
   const [audioLevel, setAudioLevel] = useState<number>(0);
+  const [audioBands, setAudioBands] = useState<number[] | null>(null);
+  const [studioRecording, setStudioRecording] = useState<boolean>(false);
+  const [windowDragActive, setWindowDragActive] = useState<boolean>(false);
+  const [droppedMediaPath, setDroppedMediaPath] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string>('');
   const [toastOpen, setToastOpen] = useState<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
+
+  const navListRef = useRef<HTMLDivElement | null>(null);
+  const navBtnRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [railThumb, setRailThumb] = useState<{ y: number; h: number; ready: boolean }>({
+    y: 0,
+    h: 36,
+    ready: false,
+  });
 
   const [studioIncoming, setStudioIncoming] = useState<string | undefined>(undefined);
   const [translatorIncoming, setTranslatorIncoming] = useState<{
@@ -98,6 +152,47 @@ export default function MainWindow() {
     srcLang?: string;
     tgtLang?: string;
   } | null>(null);
+
+  const measureRail = useCallback(() => {
+    const idx = NAV_ITEMS.findIndex((item) => item.id === activeTab);
+    const activeBtn = navBtnRefs.current[idx];
+    if (!activeBtn) return;
+    const y = activeBtn.offsetTop;
+    const h = activeBtn.offsetHeight;
+    setRailThumb((prev) =>
+      prev.y === y && prev.h === h && prev.ready ? prev : { y, h, ready: h > 0 }
+    );
+  }, [activeTab]);
+
+  useLayoutEffect(() => {
+    measureRail();
+  }, [measureRail]);
+
+  useEffect(() => {
+    const navEl = navListRef.current;
+    if (!navEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measureRail());
+    ro.observe(navEl);
+    for (const btn of navBtnRefs.current) {
+      if (btn) ro.observe(btn);
+    }
+    return () => ro.disconnect();
+  }, [measureRail]);
+
+  // Ctrl+1 .. Ctrl+5 quick keyboard tab switching
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+        const idx = ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5'].indexOf(e.code);
+        if (idx >= 0 && NAV_ITEMS[idx]) {
+          e.preventDefault();
+          setActiveTab(NAV_ITEMS[idx].id);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -120,7 +215,6 @@ export default function MainWindow() {
     }
   }, []);
 
-  // Initial data hydration
   useEffect(() => {
     let active = true;
     Promise.all([
@@ -138,16 +232,53 @@ export default function MainWindow() {
         setModels(list);
         setStarterReady(ready);
       })
-      .catch(() => {
-        // Keep safe defaults
-      });
+      .catch(() => {});
 
     return () => {
       active = false;
     };
   }, []);
 
-  // Global window events subscription
+  // Native Tauri v2 file drag-and-drop anywhere on MainWindow
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    let unlistenDrop: (() => void) | undefined;
+
+    import('@tauri-apps/api/webview')
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((event) => {
+          if (!active) return;
+          if (event.payload.type === 'over' || event.payload.type === 'enter') {
+            setWindowDragActive(true);
+          } else if (event.payload.type === 'leave') {
+            setWindowDragActive(false);
+          } else if (event.payload.type === 'drop') {
+            setWindowDragActive(false);
+            const firstPath = event.payload.paths?.[0];
+            if (firstPath && isSupportedMediaPath(firstPath)) {
+              setDroppedMediaPath(firstPath);
+              setActiveTab('media');
+            } else if (firstPath) {
+              showToast(
+                'Поддерживаются аудио- и видеофайлы (.ogg, .mp3, .wav, .flac, .m4a, .mp4, .mkv, .webm)'
+              );
+            }
+          }
+        })
+      )
+      .then((fn) => {
+        if (active) unlistenDrop = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlistenDrop?.();
+    };
+  }, [showToast]);
+
   useEffect(() => {
     let active = true;
     const unlisteners: Array<() => void> = [];
@@ -157,7 +288,11 @@ export default function MainWindow() {
         if (active) setRamStatus(status);
       });
       const u2 = await listenEvent('audio:level', (ev) => {
-        if (active) setAudioLevel(Math.max(0, Math.min(1, ev.level)));
+        if (!active) return;
+        setAudioLevel(Math.max(0, Math.min(1, ev.level)));
+        if (ev.bands && ev.bands.length > 0) {
+          setAudioBands(ev.bands);
+        }
       });
       const u3 = await listenEvent('settings:changed', (next) => {
         if (active) setSettings(next);
@@ -168,7 +303,7 @@ export default function MainWindow() {
         if (ev.stage === 'ready') {
           setStarterDownloading(false);
           void refreshModels();
-          showToast('Модель скачана и распакована');
+          showToast('Модель скачана, проверена и распакована');
         } else if (ev.stage === 'cancelled' || ev.stage === 'error') {
           setStarterDownloading(false);
         }
@@ -182,13 +317,20 @@ export default function MainWindow() {
             tgtLang: ev.tgt_lang,
           });
           setActiveTab('translate');
+        } else if (ev.tab === 'media') {
+          setActiveTab('media');
+        } else if (ev.tab === 'history' || ev.tab === 'settings') {
+          setActiveTab(ev.tab);
         } else {
-          setStudioIncoming(ev.text);
+          if (ev.text) setStudioIncoming(ev.text);
           setActiveTab('studio');
         }
       });
+      const u6 = await listenEvent('dictation:state', (ev) => {
+        if (active) setStudioRecording(ev.recording);
+      });
 
-      const list = [u1, u2, u3, u4, u5];
+      const list = [u1, u2, u3, u4, u5, u6];
       if (!active) {
         for (const fn of list) fn();
       } else {
@@ -226,6 +368,12 @@ export default function MainWindow() {
     [showToast]
   );
 
+  const handleCycleTheme = () => {
+    const idx = THEME_CYCLE.indexOf(settings.theme);
+    const nextTheme = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
+    void handleUpdateSettings({ ...settings, theme: nextTheme });
+  };
+
   const handleUnloadRam = useCallback(async () => {
     try {
       const next = await unloadModels();
@@ -256,7 +404,7 @@ export default function MainWindow() {
         total_bytes: 0,
         percent: 0,
         stage: 'error',
-        error: err instanceof Error ? err.message : 'Ошибка запуска загрузки',
+        error: extractErrorMessage(err, 'Ошибка запуска загрузки'),
       });
     }
   }, []);
@@ -270,7 +418,7 @@ export default function MainWindow() {
   }, []);
 
   const handleOpenHistoryInStudio = useCallback((entry: HistoryEntry) => {
-    if (entry.kind === 'translate') {
+    if (entry.kind === 'translate' || entry.kind === 'ocr') {
       setTranslatorIncoming({
         text: entry.source_text || entry.result_text,
         srcLang: entry.src_lang,
@@ -278,26 +426,64 @@ export default function MainWindow() {
       });
       setActiveTab('translate');
     } else {
-      setStudioIncoming(entry.source_text || entry.result_text);
+      setStudioIncoming(entry.result_text || entry.source_text);
       setActiveTab('studio');
     }
   }, []);
 
   const clearStudioIncoming = useCallback(() => setStudioIncoming(undefined), []);
   const clearTranslatorIncoming = useCallback(() => setTranslatorIncoming(null), []);
+  const clearDroppedMedia = useCallback(() => setDroppedMediaPath(null), []);
 
   const ramRounded = Math.round(ramStatus.process_ram_mb);
   const loadedCount =
     ramStatus.loaded_asr_packs.length + ramStatus.loaded_tr_pairs.length;
 
   return (
-    <div className="win-main" role="application" aria-label="TinyBar">
-      {/* Custom Frameless Fluent Titlebar */}
+    <div
+      className="win-main"
+      onDragOver={(e) => {
+        if (!isTauri() && e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          setWindowDragActive(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!isTauri() && e.currentTarget === e.target) {
+          setWindowDragActive(false);
+        }
+      }}
+      onDrop={(e) => {
+        if (!isTauri()) {
+          e.preventDefault();
+          setWindowDragActive(false);
+          const f = e.dataTransfer.files?.[0];
+          if (f && isSupportedMediaPath(f.name)) {
+            setDroppedMediaPath(f.name);
+            setActiveTab('media');
+          }
+        }
+      }}
+    >
+      {windowDragActive && (
+        <div className="window-drop-overlay" aria-live="polite">
+          <UploadFileIcon size={30} />
+          <div className="window-drop-title">Отпустите файл для локальной расшифровки</div>
+          <div className="window-drop-sub">
+            .ogg (голосовые Telegram), .mp3, .wav, .flac, .m4a, .mp4, .mkv, .webm
+          </div>
+        </div>
+      )}
+
+      {/* Custom Frameless Obsidian Glass Titlebar */}
       <header className="titlebar" data-tauri-drag-region>
         <div className="titlebar-left" data-tauri-drag-region>
           <AppIcon />
           <span className="titlebar-title" data-tauri-drag-region>
             TinyBar
+          </span>
+          <span className="badge mono" style={{ fontSize: 10 }} data-tauri-drag-region>
+            v0.2.0
           </span>
           <span className="ram-badge tabular" data-tauri-drag-region>
             <span className={`ram-dot${ramStatus.models_loaded ? ' active' : ''}`} />
@@ -305,6 +491,37 @@ export default function MainWindow() {
               {`RAM: ${ramRounded} МБ • ${ramStatus.models_loaded ? 'Активно' : 'В трее'}`}
             </span>
           </span>
+        </div>
+
+        <div className="titlebar-actions">
+          {ramStatus.models_loaded && (
+            <button
+              type="button"
+              className="titlebar-pill-btn"
+              title="Выгрузить модели из ОЗУ прямо сейчас (~31 МБ в трее)"
+              aria-label="Выгрузить модели из памяти"
+              onClick={() => void handleUnloadRam()}
+            >
+              <BoltRamIcon size={12.5} />
+              <span>Выгрузить</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="titlebar-pill-btn"
+            title={`Тема: ${themeLabelRu(settings.theme)} (нажмите для смены)`}
+            aria-label={`Переключить тему оформления (${themeLabelRu(settings.theme)})`}
+            onClick={handleCycleTheme}
+          >
+            {settings.theme === 'dark' ? (
+              <MoonIcon size={13.5} />
+            ) : settings.theme === 'light' ? (
+              <SunIcon size={13.5} />
+            ) : (
+              <LaptopSystemIcon size={13.5} />
+            )}
+          </button>
         </div>
 
         <div className="titlebar-right">
@@ -331,14 +548,7 @@ export default function MainWindow() {
               showToast('TinyBar продолжает работать в трее');
             }}
           >
-            <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
-              <path
-                d="M2.5 2.5l7 7M9.5 2.5l-7 7"
-                stroke="currentColor"
-                strokeWidth="1.2"
-                strokeLinecap="round"
-              />
-            </svg>
+            <CloseIcon size={12} />
           </button>
         </div>
       </header>
@@ -346,94 +556,48 @@ export default function MainWindow() {
       {/* Main Layout */}
       <div className="win-body">
         <nav className="nav-rail" aria-label="Разделы TinyBar">
-          <div className="nav-list">
-            <button
-              type="button"
-              className={`nav-item${activeTab === 'studio' ? ' active' : ''}`}
-              aria-current={activeTab === 'studio' ? 'page' : undefined}
-              onClick={() => setActiveTab('studio')}
-            >
-              <svg
-                className="nav-icon"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+          <div ref={navListRef} className="nav-list">
+            {railThumb.ready && (
+              <span
+                className="nav-rail-indicator"
                 aria-hidden="true"
-              >
-                <rect x="5" y="1.5" width="6" height="8" rx="3" />
-                <path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2M5.5 14.5h5" />
-              </svg>
-              <span>Промпт-студия</span>
-            </button>
+                style={{
+                  height: `${railThumb.h}px`,
+                  transform: `translate3d(0, ${railThumb.y}px, 0)`,
+                }}
+              />
+            )}
 
-            <button
-              type="button"
-              className={`nav-item${activeTab === 'translate' ? ' active' : ''}`}
-              aria-current={activeTab === 'translate' ? 'page' : undefined}
-              onClick={() => setActiveTab('translate')}
-            >
-              <svg
-                className="nav-icon"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M2 4h7M5.5 2v2M7.5 4c-.6 2.5-2.2 4.5-4.5 5.5M4 6.5c.8 1.2 2 2.2 3.2 2.8" />
-                <path d="M9.5 14l2.2-5.5L14 14M10.3 12.2h3" />
-              </svg>
-              <span>Переводчик</span>
-            </button>
-
-            <button
-              type="button"
-              className={`nav-item${activeTab === 'history' ? ' active' : ''}`}
-              aria-current={activeTab === 'history' ? 'page' : undefined}
-              onClick={() => setActiveTab('history')}
-            >
-              <svg
-                className="nav-icon"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <circle cx="8" cy="8" r="6" />
-                <path d="M8 4.8V8l2.2 1.6" />
-              </svg>
-              <span>История</span>
-            </button>
-
-            <button
-              type="button"
-              className={`nav-item${activeTab === 'settings' ? ' active' : ''}`}
-              aria-current={activeTab === 'settings' ? 'page' : undefined}
-              onClick={() => setActiveTab('settings')}
-            >
-              <svg
-                className="nav-icon"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <circle cx="8" cy="8" r="2.2" />
-                <path d="M8 2v1.6M8 12.4V14M2 8h1.6M12.4 8H14M3.8 3.8l1.1 1.1M11.1 11.1l1.1 1.1M12.2 3.8l-1.1 1.1M4.9 11.1l-1.1 1.1" />
-              </svg>
-              <span>Модели и настройки</span>
-            </button>
+            {NAV_ITEMS.map((item, idx) => {
+              const isActive = activeTab === item.id;
+              const Icon = item.Icon;
+              return (
+                <button
+                  key={item.id}
+                  ref={(el) => {
+                    navBtnRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  className={`nav-item${isActive ? ' active' : ''}${
+                    !railThumb.ready ? ' has-no-indicator' : ''
+                  }`}
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => setActiveTab(item.id)}
+                >
+                  <span className="nav-item-main">
+                    <Icon className="nav-icon" size={16} />
+                    <span>{item.label}</span>
+                  </span>
+                  {item.id === 'studio' && studioRecording ? (
+                    <span className="nav-live-dot" title="Идёт запись голоса" aria-hidden="true" />
+                  ) : (
+                    <span className="nav-shortcut-hint" aria-hidden="true">
+                      {item.hint}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
 
           <div className="nav-footer">
@@ -464,8 +628,10 @@ export default function MainWindow() {
             <PromptStudio
               settings={settings}
               audioLevel={audioLevel}
+              audioBands={audioBands}
               initialText={studioIncoming}
               onInitialTextConsumed={clearStudioIncoming}
+              onUpdateSettings={handleUpdateSettings}
               onToast={showToast}
             />
           )}
@@ -473,8 +639,25 @@ export default function MainWindow() {
           {activeTab === 'translate' && (
             <TranslatorView
               settings={settings}
+              models={models}
               incomingPayload={translatorIncoming}
               onIncomingConsumed={clearTranslatorIncoming}
+              onRefreshModels={refreshModels}
+              onUpdateSettings={handleUpdateSettings}
+              onToast={showToast}
+            />
+          )}
+
+          {activeTab === 'media' && (
+            <MediaScreenView
+              settings={settings}
+              droppedFilePath={droppedMediaPath}
+              onDroppedFileConsumed={clearDroppedMedia}
+              onOpenInStudio={(txt) => {
+                setStudioIncoming(txt);
+                setActiveTab('studio');
+              }}
+              onUpdateSettings={handleUpdateSettings}
               onToast={showToast}
             />
           )}
@@ -494,6 +677,7 @@ export default function MainWindow() {
               models={models}
               downloadProgress={downloadProgress}
               audioLevel={audioLevel}
+              audioBands={audioBands}
               onUpdateSettings={handleUpdateSettings}
               onUnloadRam={handleUnloadRam}
               onRefreshModels={refreshModels}

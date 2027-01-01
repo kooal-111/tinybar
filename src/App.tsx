@@ -4,10 +4,17 @@ import type { ThemeMode, WindowMode } from './types';
 import MainWindow from './windows/MainWindow';
 import CapsuleWindow from './windows/CapsuleWindow';
 import PopoverWindow from './windows/PopoverWindow';
+import OcrOverlayWindow from './windows/OcrOverlayWindow';
+import SubtitlesWindow from './windows/SubtitlesWindow';
 
 function readWindowMode(): WindowMode {
   const param = new URLSearchParams(window.location.search).get('window');
-  if (param === 'capsule' || param === 'popover') {
+  if (
+    param === 'capsule' ||
+    param === 'popover' ||
+    param === 'ocr' ||
+    param === 'subtitles'
+  ) {
     return param;
   }
   return 'main';
@@ -26,12 +33,10 @@ export default function App() {
   const [windowMode] = useState<WindowMode>(() => readWindowMode());
   const [themeMode, setThemeMode] = useState<ThemeMode>('dark');
 
-  // Set window attribute for CSS transparency rules
   useEffect(() => {
     document.documentElement.dataset.window = windowMode;
   }, [windowMode]);
 
-  // Apply resolved theme and watch OS preference when theme === 'system'
   useEffect(() => {
     const apply = () => {
       document.documentElement.dataset.theme = resolveTheme(themeMode);
@@ -45,7 +50,6 @@ export default function App() {
     return () => mq.removeEventListener('change', onChange);
   }, [themeMode]);
 
-  // Load initial theme setting and listen for updates across windows
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
@@ -83,6 +87,12 @@ export default function App() {
   }
   if (windowMode === 'popover') {
     return <PopoverWindow />;
+  }
+  if (windowMode === 'ocr') {
+    return <OcrOverlayWindow />;
+  }
+  if (windowMode === 'subtitles') {
+    return <SubtitlesWindow />;
   }
   return <MainWindow />;
 }

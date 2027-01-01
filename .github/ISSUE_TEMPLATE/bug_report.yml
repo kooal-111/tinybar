@@ -25,8 +25,12 @@ body:
         - Dictation / Capsule (Alt+Space)
         - RU → EN Dictation (Alt+Shift+D)
         - Quick Translate Popover (Alt+T)
+        - Screen Region OCR (Alt+Shift+T)
+        - Live PC Subtitles / Loopback (Alt+Shift+S)
+        - File Drag & Drop Transcription (.ogg / .mp3 / .mp4)
         - Prompt Studio
         - Translator (82 languages / HTML)
+        - Personal Vocabulary / Context Biasing
         - Audio DSP / Microphone
         - Models & Downloads
         - Hotkeys / Keyboard Layout
@@ -40,7 +44,7 @@ body:
     id: version
     attributes:
       label: TinyBar version
-      placeholder: "v0.1.0"
+      placeholder: "v0.2.0"
     validations:
       required: true
 

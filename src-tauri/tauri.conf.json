@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TinyBar",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "dev.tinybar.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -15,10 +15,10 @@
         "label": "main",
         "title": "TinyBar",
         "url": "index.html?window=main",
-        "width": 840,
-        "height": 580,
-        "minWidth": 720,
-        "minHeight": 480,
+        "width": 920,
+        "height": 640,
+        "minWidth": 780,
+        "minHeight": 530,
         "decorations": false,
         "transparent": true,
         "resizable": true,
@@ -30,8 +30,8 @@
         "label": "capsule",
         "title": "TinyBar Dictation",
         "url": "index.html?window=capsule",
-        "width": 640,
-        "height": 84,
+        "width": 668,
+        "height": 98,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
@@ -45,13 +45,42 @@
         "label": "popover",
         "title": "TinyBar Translate",
         "url": "index.html?window=popover",
-        "width": 404,
-        "height": 310,
+        "width": 412,
+        "height": 320,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "resizable": false,
+        "visible": false,
+        "shadow": false
+      },
+      {
+        "label": "ocr",
+        "title": "TinyBar OCR Capture",
+        "url": "index.html?window=ocr",
+        "width": 1280,
+        "height": 720,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "visible": false,
+        "shadow": false
+      },
+      {
+        "label": "subtitles",
+        "title": "TinyBar Live Subtitles",
+        "url": "index.html?window=subtitles",
+        "width": 744,
+        "height": 138,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "focus": false,
         "visible": false,
         "shadow": false
       }
@@ -61,11 +90,20 @@
       "capabilities": ["default"]
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc0NjEzNkVFOUVEMjFGMEIKUldRTEg5S2U3alpoZEcwZ1RSRVZ4eTUwTkk3NERvZURYeklTbURyZW9EeFBMZnNGeUJ6MEkwRzIK",
+      "endpoints": [
+        "https://github.com/kooal-111/tinybar/releases/latest/download/latest.json"
+      ]
+    }
+  },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "publisher": "TinyBar",
-    "shortDescription": "Offline voice prompt dictation and 82-language translation utility",
+    "shortDescription": "Offline voice prompt dictation, screen OCR, live subtitles & 82-language translation utility",
     "copyright": "Copyright (c) 2026-2027 TinyBar, Apache-2.0",
     "icon": [
       "icons/32x32.png",

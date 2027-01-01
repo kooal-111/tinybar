@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
-use tracing::{debug, warn};
+use tracing::warn;
 
 /// Window backdrop vibrancy style supported on Windows 11.
 #[derive(Debug, Clone, Copy)]
@@ -10,7 +10,9 @@ pub enum VibrancyKind {
     Acrylic,
 }
 
+#[cfg(windows)]
 const MONITOR_MARGIN_PX: i32 = 12;
+#[cfg(windows)]
 const CAPSULE_BOTTOM_OFFSET_PX: i32 = 28;
 const COPY_POLL_MAX_MS: u64 = 240;
 const COPY_POLL_STEP_MS: u64 = 15;
@@ -19,13 +21,45 @@ const CLIPBOARD_RESTORE_DELAY_MS: u64 = 650;
 
 static PASTE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Captures the currently active foreground window handle as `isize` (`0` if unavailable).
+/// Captures the currently active external foreground window handle as `isize` (`0` if unavailable,
+/// or if the foreground window belongs to TinyBar itself or the Windows taskbar/tray menu).
 pub fn capture_foreground_window() -> isize {
     #[cfg(windows)]
     {
-        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+        };
         // SAFETY: GetForegroundWindow has no preconditions and returns null on failure.
         let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return 0;
+        }
+
+        let mut pid: u32 = 0;
+        // SAFETY: hwnd is non-null and &mut pid is a valid writable u32 pointer.
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == std::process::id() {
+            return 0;
+        }
+
+        let mut class_buf = [0u16; 64];
+        // SAFETY: class_buf is a valid writable UTF-16 stack buffer.
+        let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&class_buf[..(len as usize).min(class_buf.len())]);
+            if matches!(
+                cls.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+            ) {
+                return 0;
+            }
+        }
+
         hwnd.0 as isize
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -478,7 +512,7 @@ pub fn apply_window_vibrancy(
         };
 
         if let Err(err) = result {
-            debug!("Не удалось применить эффект {kind:?}: {err}");
+            tracing::debug!("Не удалось применить эффект {kind:?}: {err}");
         }
     }
     #[cfg(target_os = "macos")]

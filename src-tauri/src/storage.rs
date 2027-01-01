@@ -17,6 +17,8 @@ pub struct HotkeyConfig {
     pub quick_dictate_en: String,
     pub translate_selection: String,
     pub open_studio: String,
+    pub ocr_capture: String,
+    pub live_subtitles: String,
 }
 
 impl Default for HotkeyConfig {
@@ -26,8 +28,14 @@ impl Default for HotkeyConfig {
             quick_dictate_en: "Alt+Shift+D".to_string(),
             translate_selection: "Alt+T".to_string(),
             open_studio: "Alt+Shift+Space".to_string(),
+            ocr_capture: "Alt+Shift+T".to_string(),
+            live_subtitles: "Alt+Shift+S".to_string(),
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Persistent application settings shared with the frontend.
@@ -39,15 +47,23 @@ pub struct AppSettings {
     pub dictation_mode: String,
     pub pause_ms: u32,
     pub auto_period_on_pause: bool,
+    pub vocab_enabled: bool,
+    pub custom_vocab: Vec<String>,
     pub mic_device: Option<String>,
+    pub loopback_device: Option<String>,
     pub cpu_threads: usize,
     pub idle_unload_minutes: u32,
     pub restore_clipboard: bool,
     pub autostart: bool,
+    #[serde(default = "default_true")]
+    pub sound_cues: bool,
     pub default_src_lang: String,
     pub default_tgt_lang: String,
     pub translate_beam: usize,
     pub translate_is_html: bool,
+    pub translate_auto: bool,
+    pub subtitles_src_lang: String,
+    pub subtitles_tgt_lang: String,
     pub hotkeys: HotkeyConfig,
 }
 
@@ -63,15 +79,22 @@ impl Default for AppSettings {
             dictation_mode: "toggle".to_string(),
             pause_ms: 2000,
             auto_period_on_pause: false,
+            vocab_enabled: true,
+            custom_vocab: Vec::new(),
             mic_device: None,
+            loopback_device: None,
             cpu_threads: default_threads,
             idle_unload_minutes: 5,
             restore_clipboard: true,
             autostart: false,
+            sound_cues: true,
             default_src_lang: "ru".to_string(),
             default_tgt_lang: "en".to_string(),
             translate_beam: 4,
             translate_is_html: true,
+            translate_auto: true,
+            subtitles_src_lang: "en".to_string(),
+            subtitles_tgt_lang: "ru".to_string(),
             hotkeys: HotkeyConfig::default(),
         }
     }

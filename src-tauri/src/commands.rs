@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -12,10 +13,14 @@ use uuid::Uuid;
 use crate::asr::{self, LiveAsrResult, TranscriptUpdate};
 use crate::audio::{self, AudioCapture, AudioDeviceInfo};
 use crate::hotkeys::{HotkeyManager, HotkeyStatus};
+use crate::loopback::{ActiveSubtitlesSession, SubtitlesStatePayload, SubtitlesUpdatePayload};
+use crate::media::{self, FileTranscriptionResult, MediaProgressPayload};
 use crate::memory::{AiRuntime, OwnedJobGuard, RamStatus};
 use crate::models::{DownloadProgress, ModelPackInfo};
+use crate::ocr::{self, CapturedScreen, OcrSelectionRect};
 use crate::storage::{AppSettings, HistoryEntry, Storage};
 use crate::translator::{self, TranslateParams};
+use crate::updater::{self, AppUpdateInfo};
 use crate::{tray, win32};
 
 pub struct ActiveDictation {
@@ -42,11 +47,11 @@ pub enum DictationPhase {
     Recording(ActiveDictation),
 }
 
-struct DownloadBusyGuard<'a> {
+struct AtomicBusyGuard<'a> {
     flag: &'a AtomicBool,
 }
 
-impl<'a> DownloadBusyGuard<'a> {
+impl<'a> AtomicBusyGuard<'a> {
     fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
         if flag.swap(true, Ordering::AcqRel) {
             None
@@ -56,7 +61,7 @@ impl<'a> DownloadBusyGuard<'a> {
     }
 }
 
-impl Drop for DownloadBusyGuard<'_> {
+impl Drop for AtomicBusyGuard<'_> {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::Release);
     }
@@ -70,10 +75,15 @@ pub struct AppState {
     pub hotkeys: Mutex<HotkeyManager>,
     pub hotkey_statuses: Mutex<Vec<HotkeyStatus>>,
     pub dictation: Mutex<DictationPhase>,
+    pub mic_test: Mutex<Option<AudioCapture>>,
+    pub subtitles: Mutex<Option<ActiveSubtitlesSession>>,
+    pub ocr_snapshot: Mutex<Option<CapturedScreen>>,
+    pub media_cancel: Arc<AtomicBool>,
+    pub media_busy: AtomicBool,
     pub last_target_hwnd: Mutex<isize>,
     pub explicit_exit: AtomicBool,
     pub download_busy: AtomicBool,
-    pub translate_seq: std::sync::atomic::AtomicU64,
+    pub translate_seq: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,17 +114,55 @@ pub struct TranslateRequest {
     pub speaker_gender: String,
     pub addressee_gender: String,
     pub plural_you: bool,
+    #[serde(default)]
+    pub record_history: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileTranscribeOptions {
+    pub path: String,
+    pub lang: String,
+    pub translate_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrRegionRequest {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrResult {
+    pub recognized_text: String,
+    pub detected_lang: String,
+    pub translated_text: Option<String>,
+    pub tgt_lang: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitlesOptions {
+    pub src_lang: String,
+    pub tgt_lang: String,
+    pub device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct AudioLevelPayload {
     level: f32,
+    peak: f32,
+    bands: [f32; audio::VOICE_SPECTRUM_BANDS],
+    source: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct DictationStatePayload {
     recording: bool,
     mode: String,
+    dictation_mode: String,
     translate_to_en: bool,
     detected_lang: Option<String>,
     elapsed_ms: u64,
@@ -142,6 +190,8 @@ struct TranslateChunkPayload {
     text: String,
     done: bool,
     elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detected_src_lang: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,14 +215,19 @@ struct StudioLoadTextPayload {
     tab: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct OcrSnapshotPayload {
+    image_data_url: String,
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+}
+
 pub fn emit_ram_status(app: &AppHandle, state: &AppState) {
     let status = state.ai.status();
     let _ = app.emit("ram:status", status);
-}
-
-fn contains_cyrillic(s: &str) -> bool {
-    s.chars()
-        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c) || ('\u{0500}'..='\u{052F}').contains(&c))
 }
 
 fn push_history(
@@ -212,27 +267,102 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
-pub fn show_capsule_window(app: &AppHandle) {
+pub fn open_main_window_tab(app: &AppHandle, tab: &str) {
+    show_main_window(app);
+    let _ = app.emit(
+        "studio:load_text",
+        StudioLoadTextPayload {
+            text: String::new(),
+            src_lang: None,
+            tgt_lang: None,
+            tab: tab.to_string(),
+        },
+    );
+}
+
+/// Reconciles scoped ephemeral `Escape` / `Enter` shortcuts against whichever modal window
+/// (`ocr` overlay or quick `capsule`) is currently active.
+pub fn refresh_active_modal_keys(app: &AppHandle) {
+    let state = app.state::<AppState>();
+
+    let ocr_active = state
+        .ocr_snapshot
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+
+    if ocr_active {
+        if let Ok(mut mgr) = state.hotkeys.lock() {
+            mgr.set_ephemeral_modal_keys(app, true, false, |handle, key| {
+                if key == "Escape" {
+                    hide_ocr_window(handle);
+                }
+            });
+        };
+        return;
+    }
+
+    let quick_capsule_active = state
+        .dictation
+        .lock()
+        .map(|g| match &*g {
+            DictationPhase::Recording(d) => d.mode == "quick",
+            DictationPhase::Starting { mode, .. } => mode == "quick",
+            DictationPhase::Idle => false,
+        })
+        .unwrap_or(false);
+
+    if quick_capsule_active {
+        let is_hold_mode = state
+            .settings
+            .lock()
+            .map(|s| s.dictation_mode == "hold")
+            .unwrap_or(false);
+        if let Ok(mut mgr) = state.hotkeys.lock() {
+            mgr.set_ephemeral_modal_keys(app, true, !is_hold_mode, |handle, key| {
+                let h = handle.clone();
+                if key == "Escape" {
+                    std::thread::spawn(move || {
+                        cancel_dictation_internal(&h);
+                    });
+                } else if key == "Enter" {
+                    std::thread::spawn(move || {
+                        let _ = stop_dictation_internal(&h, true);
+                    });
+                }
+            });
+        };
+        return;
+    }
+
+    if let Ok(mut mgr) = state.hotkeys.lock() {
+        mgr.clear_ephemeral_modal_keys(app);
+    };
+}
+
+pub fn show_capsule_window(app: &AppHandle, _is_hold_mode: bool) {
     if let Some(win) = app.get_webview_window("capsule") {
         let scale = win.scale_factor().unwrap_or(1.0);
-        let phys_w = (640.0 * scale).round() as i32;
-        let phys_h = (84.0 * scale).round() as i32;
+        let phys_w = (650.0 * scale).round() as i32;
+        let phys_h = (90.0 * scale).round() as i32;
         #[cfg(windows)]
         let (x, y) = win32::get_capsule_bottom_center_pos(phys_w, phys_h);
         #[cfg(not(windows))]
-        let (x, y) = if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
-            let pos = mon.position();
-            let sz = mon.size();
-            let margin = (48.0 * scale).round() as i32;
-            (
-                pos.x + ((sz.width as i32 - phys_w) / 2).max(0),
-                pos.y + (sz.height as i32 - phys_h - margin).max(0),
-            )
-        } else {
-            win32::get_capsule_bottom_center_pos(phys_w, phys_h)
-        };
+        let (x, y) =
+            if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+                let pos = mon.position();
+                let sz = mon.size();
+                let margin = (48.0 * scale).round() as i32;
+                (
+                    pos.x + ((sz.width as i32 - phys_w) / 2).max(0),
+                    pos.y + (sz.height as i32 - phys_h - margin).max(0),
+                )
+            } else {
+                win32::get_capsule_bottom_center_pos(phys_w, phys_h)
+            };
         let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
         let _ = win.show();
+        refresh_active_modal_keys(app);
     }
 }
 
@@ -240,26 +370,28 @@ pub fn hide_capsule_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("capsule") {
         let _ = win.hide();
     }
+    refresh_active_modal_keys(app);
 }
 
 pub fn show_popover_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("popover") {
         let scale = win.scale_factor().unwrap_or(1.0);
-        let phys_w = (404.0 * scale).round() as i32;
-        let phys_h = (310.0 * scale).round() as i32;
+        let phys_w = (412.0 * scale).round() as i32;
+        let phys_h = (320.0 * scale).round() as i32;
         #[cfg(windows)]
         let (x, y) = win32::get_cursor_monitor_clamped_pos(phys_w, phys_h);
         #[cfg(not(windows))]
-        let (x, y) = if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
-            let pos = mon.position();
-            let sz = mon.size();
-            (
-                pos.x + ((sz.width as i32 - phys_w) / 2).max(0),
-                pos.y + ((sz.height as i32 - phys_h) / 2).max(0),
-            )
-        } else {
-            win32::get_cursor_monitor_clamped_pos(phys_w, phys_h)
-        };
+        let (x, y) =
+            if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+                let pos = mon.position();
+                let sz = mon.size();
+                (
+                    pos.x + ((sz.width as i32 - phys_w) / 2).max(0),
+                    pos.y + ((sz.height as i32 - phys_h) / 2).max(0),
+                )
+            } else {
+                win32::get_cursor_monitor_clamped_pos(phys_w, phys_h)
+            };
         let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
         let _ = win.show();
         let _ = win.set_focus();
@@ -270,6 +402,50 @@ pub fn hide_popover_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("popover") {
         let _ = win.hide();
     }
+}
+
+pub fn show_subtitles_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("subtitles") {
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let phys_w = (720.0 * scale).round() as i32;
+        let phys_h = (128.0 * scale).round() as i32;
+        #[cfg(windows)]
+        let (x, y) = win32::get_capsule_bottom_center_pos(phys_w, phys_h);
+        #[cfg(not(windows))]
+        let (x, y) =
+            if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+                let pos = mon.position();
+                let sz = mon.size();
+                let margin = (54.0 * scale).round() as i32;
+                (
+                    pos.x + ((sz.width as i32 - phys_w) / 2).max(0),
+                    pos.y + (sz.height as i32 - phys_h - margin).max(0),
+                )
+            } else {
+                (280, 620)
+            };
+        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+        let _ = win.set_ignore_cursor_events(false);
+        let _ = win.show();
+    }
+}
+
+pub fn hide_subtitles_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("subtitles") {
+        let _ = win.set_ignore_cursor_events(false);
+        let _ = win.hide();
+    }
+}
+
+pub fn hide_ocr_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("ocr") {
+        let _ = win.hide();
+    }
+    let state = app.state::<AppState>();
+    if let Ok(mut snap) = state.ocr_snapshot.lock() {
+        *snap = None;
+    };
+    refresh_active_modal_keys(app);
 }
 
 pub fn sync_autostart(app: &AppHandle, enabled: bool) {
@@ -300,11 +476,13 @@ pub fn start_dictation_internal(
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
 
+    // Ensure any zero-RAM Settings mic tester releases the audio device before dictation starts.
+    stop_mic_test_internal(&state);
+
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let stop_pending = Arc::new(AtomicBool::new(false));
     let translate_flag = Arc::new(AtomicBool::new(opts.translate_to_en));
 
-    // Atomically transition Idle -> Starting to eliminate double-start races.
     {
         let mut guard = state
             .dictation
@@ -321,12 +499,16 @@ pub fn start_dictation_internal(
         };
     }
 
+    let settings_snapshot = state
+        .settings
+        .lock()
+        .ok()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let is_hold_mode = settings_snapshot.dictation_mode == "hold";
+
     let result = (|| -> Result<ActiveDictation, String> {
-        let settings = state
-            .settings
-            .lock()
-            .map_err(|_| "Не удалось прочитать настройки".to_string())?
-            .clone();
+        let settings = settings_snapshot.clone();
 
         if !state.ai.model_manager().is_starter_ready() {
             let msg =
@@ -353,13 +535,124 @@ pub fn start_dictation_internal(
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let app_level = app.clone();
-        let capture = AudioCapture::start(settings.mic_device.as_deref(), chunk_tx, move |level| {
-            let _ = app_level.emit("audio:level", AudioLevelPayload { level });
-        })?;
+        let capture = AudioCapture::start_with_metrics(
+            settings.mic_device.as_deref(),
+            chunk_tx,
+            move |m| {
+                let _ = app_level.emit(
+                    "audio:level",
+                    AudioLevelPayload {
+                        level: m.level,
+                        peak: m.peak,
+                        bands: m.bands,
+                        source: "mic",
+                    },
+                );
+            },
+        )?;
+
+        let context_phrases = if settings.vocab_enabled {
+            settings.custom_vocab.clone()
+        } else {
+            Vec::new()
+        };
+
+        // Dedicated incremental live RU->EN sentence translator channel so ASR decoding is never blocked.
+        let (live_tr_tx, live_tr_rx) = mpsc::sync_channel::<(String, Option<String>)>(16);
+        let ai_live_tr = state.ai.clone();
+        let app_live_tr = app.clone();
+        let tr_flag_worker = translate_flag.clone();
+        let cancel_live_tr = cancel_flag.clone();
+        let mode_live_tr = opts.mode.clone();
+        let cpu_threads = settings.cpu_threads;
+
+        std::thread::Builder::new()
+            .name("tinybar-dict-live-tr".to_string())
+            .spawn(move || {
+                let mut last_committed_translated = String::new();
+                let mut cached_en = String::new();
+
+                while let Ok((committed, det_lang)) = live_tr_rx.recv() {
+                    if cancel_live_tr.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Coalesce to newest committed snapshot if multiple updates queued
+                    let (mut latest_committed, mut latest_lang) = (committed, det_lang);
+                    while let Ok((next_c, next_l)) = live_tr_rx.try_recv() {
+                        latest_committed = next_c;
+                        latest_lang = next_l;
+                    }
+
+                    if !tr_flag_worker.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let trimmed = latest_committed.trim();
+                    if trimmed.is_empty() || trimmed == last_committed_translated {
+                        continue;
+                    }
+                    let src_code = latest_lang
+                        .as_deref()
+                        .map(translator::base_lang_code)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("ru");
+                    if src_code.eq_ignore_ascii_case("en") {
+                        continue;
+                    }
+
+                    // Incremental prefix reuse when new committed sentences append to previous committed prefix
+                    let (to_translate, keep_prefix) = if !last_committed_translated.is_empty()
+                        && trimmed.starts_with(&last_committed_translated)
+                    {
+                        let suffix = trimmed[last_committed_translated.len()..].trim();
+                        if suffix.is_empty() {
+                            continue;
+                        }
+                        (suffix.to_string(), true)
+                    } else {
+                        (trimmed.to_string(), false)
+                    };
+
+                    if let Ok(tr) = ai_live_tr.get_or_load_translator(src_code, "en", cpu_threads) {
+                        let params = TranslateParams {
+                            src_lang: src_code.to_string(),
+                            tgt_lang: "en".to_string(),
+                            text: to_translate.clone(),
+                            is_html: false,
+                            beam: 2,
+                            tone: "neutral".to_string(),
+                            speaker_gender: "none".to_string(),
+                            addressee_gender: "none".to_string(),
+                            plural_you: false,
+                        };
+                        let piece_en =
+                            translator::translate_stream_blocking(&tr, &to_translate, &params, |_| {});
+                        if !piece_en.trim().is_empty() && !cancel_live_tr.load(Ordering::Acquire) {
+                            if keep_prefix && !cached_en.is_empty() {
+                                cached_en = format!("{} {}", cached_en.trim_end(), piece_en.trim());
+                            } else {
+                                cached_en = piece_en.trim().to_string();
+                            }
+                            last_committed_translated = trimmed.to_string();
+                            let _ = app_live_tr.emit(
+                                "dictation:transcript",
+                                DictationTranscriptPayload {
+                                    mode: mode_live_tr.clone(),
+                                    committed: latest_committed,
+                                    partial: String::new(),
+                                    translated: Some(cached_en.clone()),
+                                    detected_lang: latest_lang,
+                                },
+                            );
+                        }
+                    }
+                }
+            })
+            .ok();
 
         let app_worker = app.clone();
         let stop_worker = stop_flag.clone();
         let cancel_worker = cancel_flag.clone();
+        let tr_flag_asr = translate_flag.clone();
         let lang_req = opts.lang.clone();
         let mode_worker = opts.mode.clone();
         let pause_ms = settings.pause_ms;
@@ -368,17 +661,28 @@ pub fn start_dictation_internal(
         let worker = std::thread::Builder::new()
             .name("tinybar-asr".to_string())
             .spawn(move || {
-                asr::run_live_asr_worker(
+                let prev_committed = Mutex::new(String::new());
+                asr::run_live_asr_worker_with_context(
                     asr_models,
                     lid_model,
                     lang_req,
                     pause_ms,
                     auto_period_on_pause,
+                    context_phrases,
                     chunk_rx,
                     stop_worker,
                     move |upd: TranscriptUpdate| {
                         if cancel_worker.load(Ordering::Acquire) {
                             return;
+                        }
+                        if tr_flag_asr.load(Ordering::Acquire) && !upd.committed.trim().is_empty() {
+                            if let Ok(mut prev) = prev_committed.lock() {
+                                if *prev != upd.committed {
+                                    *prev = upd.committed.clone();
+                                    let _ = live_tr_tx
+                                        .try_send((upd.committed.clone(), upd.detected_lang.clone()));
+                                }
+                            }
                         }
                         let _ = app_worker.emit(
                             "dictation:transcript",
@@ -439,13 +743,14 @@ pub fn start_dictation_internal(
 
             tray::set_tray_recording(app, true);
             if mode_emit == "quick" {
-                show_capsule_window(app);
+                show_capsule_window(app, is_hold_mode);
             }
             let _ = app.emit(
                 "dictation:state",
                 DictationStatePayload {
                     recording: true,
                     mode: mode_emit,
+                    dictation_mode: settings_snapshot.dictation_mode,
                     translate_to_en: tr_flag,
                     detected_lang: None,
                     elapsed_ms: 0,
@@ -481,7 +786,6 @@ pub fn stop_dictation_internal(app: &AppHandle, auto_paste: bool) -> Result<Dict
                 translate_to_en,
                 cancel_flag,
             } => {
-                // Keep Starting state so the starter thread cleanly aborts when ready.
                 stop_pending.store(true, Ordering::Release);
                 *guard = DictationPhase::Starting {
                     mode,
@@ -495,12 +799,13 @@ pub fn stop_dictation_internal(app: &AppHandle, auto_paste: bool) -> Result<Dict
         }
     };
 
+    refresh_active_modal_keys(app);
+
     let Some(mut d) = active else {
         tray::set_tray_recording(app, false);
         return Err("Диктовка сейчас не запущена".to_string());
     };
 
-    // Stop microphone capture first so channel closes gracefully.
     if let Some(cap) = d.capture.take() {
         cap.stop();
     }
@@ -601,6 +906,7 @@ pub fn stop_dictation_internal(app: &AppHandle, auto_paste: bool) -> Result<Dict
         DictationStatePayload {
             recording: false,
             mode: d.mode.clone(),
+            dictation_mode: settings.dictation_mode.clone(),
             translate_to_en: translate_now,
             detected_lang: Some(asr_res.detected_lang.clone()),
             elapsed_ms: asr_res.duration_ms,
@@ -644,6 +950,11 @@ pub fn stop_dictation_internal(app: &AppHandle, auto_paste: bool) -> Result<Dict
 
 pub fn cancel_dictation_internal(app: &AppHandle) {
     let state = app.state::<AppState>();
+    let dict_mode = state
+        .settings
+        .lock()
+        .map(|s| s.dictation_mode.clone())
+        .unwrap_or_else(|_| "toggle".to_string());
     let active = {
         let Ok(mut guard) = state.dictation.lock() else {
             return;
@@ -685,6 +996,7 @@ pub fn cancel_dictation_internal(app: &AppHandle) {
             DictationStatePayload {
                 recording: false,
                 mode: d.mode,
+                dictation_mode: dict_mode,
                 translate_to_en: d.translate_to_en.load(Ordering::Acquire),
                 detected_lang: None,
                 elapsed_ms: 0,
@@ -693,47 +1005,14 @@ pub fn cancel_dictation_internal(app: &AppHandle) {
         );
     }
     tray::set_tray_recording(app, false);
+    refresh_active_modal_keys(app);
 }
 
-pub fn trigger_translate_selection(app: &AppHandle) {
-    let prev_hwnd = win32::capture_foreground_window();
+/// Shared helper presenting recognized/selected text inside the quick-translate Popover and running `tinytranslate`.
+pub fn translate_into_popover(app: &AppHandle, source_text: String, history_kind: &'static str) {
     let app_clone = app.clone();
     std::thread::spawn(move || {
         let state = app_clone.state::<AppState>();
-        if prev_hwnd != 0 {
-            if let Ok(mut last) = state.last_target_hwnd.lock() {
-                *last = prev_hwnd;
-            }
-        }
-        let req_id = format!("pop-{}", Uuid::new_v4());
-        let selected = match win32::copy_selected_text_from_foreground(prev_hwnd) {
-            Ok(txt) => txt,
-            Err(err) => {
-                let _ = app_clone.emit(
-                    "popover:init",
-                    PopoverInitPayload {
-                        request_id: req_id,
-                        source_text: String::new(),
-                        src_lang: "en".to_string(),
-                        tgt_lang: "ru".to_string(),
-                        translated_text: String::new(),
-                        is_html: false,
-                        elapsed_ms: 0,
-                        loading: false,
-                        error: Some(err),
-                    },
-                );
-                show_popover_window(&app_clone);
-                return;
-            }
-        };
-
-        let (src_lang, tgt_lang) = if contains_cyrillic(&selected) {
-            ("ru".to_string(), "en".to_string())
-        } else {
-            ("en".to_string(), "ru".to_string())
-        };
-
         let settings = state
             .settings
             .lock()
@@ -741,12 +1020,30 @@ pub fn trigger_translate_selection(app: &AppHandle) {
             .map(|s| s.clone())
             .unwrap_or_default();
 
+        let detected_src = translator::detect_text_language(
+            &source_text,
+            &settings.default_src_lang,
+            &settings.default_tgt_lang,
+        );
+        let tgt_lang = if translator::base_lang_code(&detected_src)
+            .eq_ignore_ascii_case(translator::base_lang_code(&settings.default_tgt_lang))
+        {
+            if detected_src == "ru" {
+                "en".to_string()
+            } else {
+                "ru".to_string()
+            }
+        } else {
+            settings.default_tgt_lang.clone()
+        };
+
+        let req_id = format!("pop-{}", Uuid::new_v4());
         let _ = app_clone.emit(
             "popover:init",
             PopoverInitPayload {
                 request_id: req_id.clone(),
-                source_text: selected.clone(),
-                src_lang: src_lang.clone(),
+                source_text: source_text.clone(),
+                src_lang: detected_src.clone(),
                 tgt_lang: tgt_lang.clone(),
                 translated_text: String::new(),
                 is_html: false,
@@ -762,8 +1059,8 @@ pub fn trigger_translate_selection(app: &AppHandle) {
                 "popover:init",
                 PopoverInitPayload {
                     request_id: req_id,
-                    source_text: selected,
-                    src_lang,
+                    source_text,
+                    src_lang: detected_src,
                     tgt_lang,
                     translated_text: String::new(),
                     is_html: false,
@@ -782,13 +1079,13 @@ pub fn trigger_translate_selection(app: &AppHandle) {
         let _job = state.ai.begin_job();
         match state
             .ai
-            .get_or_load_translator(&src_lang, &tgt_lang, settings.cpu_threads)
+            .get_or_load_translator(&detected_src, &tgt_lang, settings.cpu_threads)
         {
             Ok(tr) => {
                 let params = TranslateParams {
-                    src_lang: src_lang.clone(),
+                    src_lang: detected_src.clone(),
                     tgt_lang: tgt_lang.clone(),
-                    text: selected.clone(),
+                    text: source_text.clone(),
                     is_html: false,
                     beam: settings.translate_beam,
                     tone: "neutral".to_string(),
@@ -798,8 +1095,9 @@ pub fn trigger_translate_selection(app: &AppHandle) {
                 };
                 let app_stream = app_clone.clone();
                 let rid = req_id.clone();
+                let det_copy = detected_src.clone();
                 let final_txt =
-                    translator::translate_stream_blocking(&tr, &selected, &params, |partial| {
+                    translator::translate_stream_blocking(&tr, &source_text, &params, |partial| {
                         let _ = app_stream.emit(
                             "translate:chunk",
                             TranslateChunkPayload {
@@ -807,6 +1105,7 @@ pub fn trigger_translate_selection(app: &AppHandle) {
                                 text: partial.to_string(),
                                 done: false,
                                 elapsed_ms: started.elapsed().as_millis() as u64,
+                                detected_src_lang: Some(det_copy.clone()),
                             },
                         );
                     });
@@ -818,17 +1117,25 @@ pub fn trigger_translate_selection(app: &AppHandle) {
                         text: final_txt.clone(),
                         done: true,
                         elapsed_ms: ms,
+                        detected_src_lang: Some(detected_src.clone()),
                     },
                 );
-                push_history(&state, "translate", &src_lang, &tgt_lang, &selected, &final_txt);
+                push_history(
+                    &state,
+                    history_kind,
+                    &detected_src,
+                    &tgt_lang,
+                    &source_text,
+                    &final_txt,
+                );
             }
             Err(err) => {
                 let _ = app_clone.emit(
                     "popover:init",
                     PopoverInitPayload {
                         request_id: req_id,
-                        source_text: selected,
-                        src_lang,
+                        source_text,
+                        src_lang: detected_src,
                         tgt_lang,
                         translated_text: String::new(),
                         is_html: false,
@@ -841,6 +1148,263 @@ pub fn trigger_translate_selection(app: &AppHandle) {
         }
         emit_ram_status(&app_clone, &state);
     });
+}
+
+pub fn trigger_translate_selection(app: &AppHandle) {
+    let prev_hwnd = win32::capture_foreground_window();
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        let state = app_clone.state::<AppState>();
+        if prev_hwnd != 0 {
+            if let Ok(mut last) = state.last_target_hwnd.lock() {
+                *last = prev_hwnd;
+            }
+        }
+        match win32::copy_selected_text_from_foreground(prev_hwnd) {
+            Ok(selected) => {
+                translate_into_popover(&app_clone, selected, "translate");
+            }
+            Err(err) => {
+                let req_id = format!("pop-{}", Uuid::new_v4());
+                let _ = app_clone.emit(
+                    "popover:init",
+                    PopoverInitPayload {
+                        request_id: req_id,
+                        source_text: String::new(),
+                        src_lang: "en".to_string(),
+                        tgt_lang: "ru".to_string(),
+                        translated_text: String::new(),
+                        is_html: false,
+                        elapsed_ms: 0,
+                        loading: false,
+                        error: Some(err),
+                    },
+                );
+                show_popover_window(&app_clone);
+            }
+        }
+    });
+}
+
+/// Captures a frozen screenshot of the monitor under the cursor and opens the fullscreen OCR selector.
+pub fn start_ocr_capture_internal(app: &AppHandle) -> Result<(), String> {
+    let prev_hwnd = win32::capture_foreground_window();
+    let state = app.state::<AppState>();
+    if prev_hwnd != 0 {
+        if let Ok(mut last) = state.last_target_hwnd.lock() {
+            *last = prev_hwnd;
+        }
+    }
+
+    let mut snap = ocr::capture_cursor_monitor_snapshot()?;
+    if let Some(win) = app.get_webview_window("ocr") {
+        // Position and show the window on the target monitor FIRST so Per-Monitor DPI v2
+        // reports that monitor's actual scale_factor rather than the previous monitor's.
+        let _ = win.set_position(tauri::PhysicalPosition::new(snap.origin_x, snap.origin_y));
+        let _ = win.set_size(tauri::PhysicalSize::new(snap.width, snap.height));
+        let _ = win.show();
+        let _ = win.set_size(tauri::PhysicalSize::new(snap.width, snap.height));
+        let _ = win.set_focus();
+
+        let scale = win.scale_factor().unwrap_or(1.0);
+        snap.scale_factor = scale;
+
+        let payload = OcrSnapshotPayload {
+            image_data_url: snap.png_data_url.clone(),
+            origin_x: snap.origin_x,
+            origin_y: snap.origin_y,
+            width: snap.width,
+            height: snap.height,
+            scale_factor: scale,
+        };
+
+        if let Ok(mut slot) = state.ocr_snapshot.lock() {
+            *slot = Some(snap);
+        }
+
+        let _ = app.emit("ocr:snapshot", payload);
+        refresh_active_modal_keys(app);
+        Ok(())
+    } else {
+        Err("Окно выделения области OCR не найдено.".to_string())
+    }
+}
+
+/// Toggles System Audio Live Subtitles (`Alt+Shift+S` or tray menu).
+pub fn toggle_live_subtitles_internal(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let is_active = state
+        .subtitles
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    if is_active {
+        stop_live_subtitles_internal(app);
+        Ok(())
+    } else {
+        let settings = state
+            .settings
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        start_live_subtitles_internal(
+            app,
+            SubtitlesOptions {
+                src_lang: settings.subtitles_src_lang,
+                tgt_lang: settings.subtitles_tgt_lang,
+                device_name: settings.loopback_device,
+            },
+        )
+    }
+}
+
+pub fn start_live_subtitles_internal(app: &AppHandle, opts: SubtitlesOptions) -> Result<(), String> {
+    stop_live_subtitles_internal(app);
+
+    let state = app.state::<AppState>();
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Не удалось прочитать настройки".to_string())?
+        .clone();
+
+    if !state.ai.model_manager().is_starter_ready() {
+        show_main_window(app);
+        return Err("Стартовые модели не загружены. Скачайте их в главном окне (~95 МБ).".to_string());
+    }
+
+    let is_auto_src =
+        opts.src_lang.trim().is_empty() || opts.src_lang.eq_ignore_ascii_case("auto");
+    let load_asr_lang = if is_auto_src {
+        "en"
+    } else {
+        opts.src_lang.as_str()
+    };
+
+    let (asr_models, lid_model) = state
+        .ai
+        .get_or_load_asr(load_asr_lang, settings.cpu_threads)?;
+
+    // When explicit source language is chosen (not "auto"), validate/preload the pair upfront
+    // so missing language packs report immediately; in "auto" mode, loopback worker resolves
+    // the translator pair dynamically as soon as TinyLID detects the spoken language.
+    if !is_auto_src {
+        let src_base = translator::base_lang_code(load_asr_lang);
+        let tgt_base = translator::base_lang_code(&opts.tgt_lang);
+        let tgt_ctrl = tinytranslate::ctrl_mask_for_locale(&opts.tgt_lang);
+        if !tgt_base.is_empty() && (!src_base.eq_ignore_ascii_case(tgt_base) || tgt_ctrl != 0) {
+            let _ = state.ai.get_or_load_translator(
+                src_base,
+                &opts.tgt_lang,
+                settings.cpu_threads,
+            )?;
+        }
+    }
+
+    let phrases = if settings.vocab_enabled {
+        settings.custom_vocab.clone()
+    } else {
+        Vec::new()
+    };
+
+    let app_lvl = app.clone();
+    let app_upd = app.clone();
+    let app_err = app.clone();
+    let src_for_err = opts.src_lang.clone();
+    let tgt_for_err = opts.tgt_lang.clone();
+
+    let session = ActiveSubtitlesSession::start(
+        opts.device_name
+            .as_deref()
+            .or(settings.loopback_device.as_deref()),
+        opts.src_lang.clone(),
+        opts.tgt_lang.clone(),
+        asr_models,
+        lid_model,
+        Arc::clone(&state.ai),
+        settings.cpu_threads,
+        phrases,
+        Some(state.ai.begin_owned_job()),
+        move |m| {
+            let _ = app_lvl.emit(
+                "audio:level",
+                AudioLevelPayload {
+                    level: m.level,
+                    peak: m.peak,
+                    bands: m.bands,
+                    source: "loopback",
+                },
+            );
+        },
+        move |upd: SubtitlesUpdatePayload| {
+            let _ = app_upd.emit("subtitles:update", upd);
+        },
+        move |err_msg: String| {
+            let _ = app_err.emit(
+                "subtitles:state",
+                SubtitlesStatePayload {
+                    active: false,
+                    paused: false,
+                    src_lang: src_for_err.clone(),
+                    tgt_lang: tgt_for_err.clone(),
+                    device_name: None,
+                    error: Some(err_msg),
+                },
+            );
+        },
+    )?;
+
+    let state_payload = session.state_payload();
+    {
+        let mut slot = state
+            .subtitles
+            .lock()
+            .map_err(|_| "Ошибка блокировки живых субтитров".to_string())?;
+        *slot = Some(session);
+    }
+
+    show_subtitles_window(app);
+    let _ = app.emit("subtitles:state", state_payload);
+    emit_ram_status(app, &state);
+    Ok(())
+}
+
+pub fn stop_live_subtitles_internal(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let existing = state.subtitles.lock().ok().and_then(|mut g| g.take());
+    if let Some(sess) = existing {
+        let src_lang = sess.src_lang.clone();
+        let tgt_lang = sess.tgt_lang.clone();
+        let snap = sess.stop();
+        if !snap.full_source.trim().is_empty() {
+            let res = if !snap.full_translated.trim().is_empty() {
+                snap.full_translated.as_str()
+            } else {
+                snap.full_source.as_str()
+            };
+            push_history(
+                &state,
+                "subtitles",
+                snap.detected_lang.as_deref().unwrap_or(&src_lang),
+                &tgt_lang,
+                &snap.full_source,
+                res,
+            );
+        }
+        let _ = app.emit(
+            "subtitles:state",
+            SubtitlesStatePayload {
+                active: false,
+                paused: false,
+                src_lang,
+                tgt_lang,
+                device_name: None,
+                error: None,
+            },
+        );
+    }
+    hide_subtitles_window(app);
+    emit_ram_status(app, &state);
 }
 
 // === Tauri Commands ===
@@ -882,6 +1446,9 @@ pub fn save_settings(
         if let Ok(mut st_guard) = state.hotkey_statuses.lock() {
             *st_guard = new_statuses.clone();
         }
+        tray::refresh_tray_hotkeys(&app, &settings.hotkeys);
+        drop(mgr);
+        refresh_active_modal_keys(&app);
         new_statuses
     } else {
         state
@@ -932,7 +1499,7 @@ pub async fn download_starter_packs(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let Some(_guard) = DownloadBusyGuard::try_acquire(&state.download_busy) else {
+    let Some(_guard) = AtomicBusyGuard::try_acquire(&state.download_busy) else {
         return Err("Загрузка уже выполняется".to_string());
     };
     let mgr = state.ai.model_manager().clone();
@@ -940,7 +1507,6 @@ pub async fn download_starter_packs(
     let app_cb = app.clone();
     let res = mgr
         .download_starter_packs(move |mut p: DownloadProgress| {
-            // Suppress intermediate per-pack "ready" so UI stays in progress until ALL starter packs finish.
             if p.stage == "ready" && p.pack_id != "starter" {
                 p.stage = "downloading".to_string();
                 p.percent = p.percent.min(99.0);
@@ -970,7 +1536,7 @@ pub async fn download_model(
     state: State<'_, AppState>,
     pack_id: String,
 ) -> Result<(), String> {
-    let Some(_guard) = DownloadBusyGuard::try_acquire(&state.download_busy) else {
+    let Some(_guard) = AtomicBusyGuard::try_acquire(&state.download_busy) else {
         return Err("Загрузка уже выполняется".to_string());
     };
     let mgr = state.ai.model_manager().clone();
@@ -997,7 +1563,7 @@ pub fn delete_model(
         return Err("Нельзя удалить модель во время загрузки".to_string());
     }
     if !state.ai.unload_all() {
-        return Err("Нельзя удалить модель, пока идёт диктовка или перевод".to_string());
+        return Err("Нельзя удалить модель, пока идёт диктовка, расшифровка или перевод".to_string());
     }
     state.ai.model_manager().delete_pack(&pack_id)?;
     emit_ram_status(&app, &state);
@@ -1009,6 +1575,87 @@ pub async fn list_audio_devices() -> Vec<AudioDeviceInfo> {
     tokio::task::spawn_blocking(audio::list_input_devices)
         .await
         .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn list_loopback_devices() -> Vec<AudioDeviceInfo> {
+    tokio::task::spawn_blocking(audio::list_loopback_devices)
+        .await
+        .unwrap_or_default()
+}
+
+pub fn stop_mic_test_internal(state: &AppState) {
+    if let Ok(mut guard) = state.mic_test.lock() {
+        if let Some(cap) = guard.take() {
+            cap.stop();
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn start_mic_test(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_name: Option<String>,
+) -> Result<(), String> {
+    let busy = state
+        .dictation
+        .lock()
+        .map(|g| !matches!(*g, DictationPhase::Idle))
+        .unwrap_or(false);
+    if busy {
+        return Err("Нельзя запустить тест микрофона во время активной диктовки.".to_string());
+    }
+
+    stop_mic_test_internal(&state);
+
+    let fallback_dev = state
+        .settings
+        .lock()
+        .ok()
+        .and_then(|s| s.mic_device.clone());
+    let chosen_dev = device_name.or(fallback_dev);
+    let app_level = app.clone();
+
+    let capture = tokio::task::spawn_blocking(move || {
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(16);
+        std::thread::Builder::new()
+            .name("tinybar-mic-test-drain".to_string())
+            .spawn(move || while rx.recv().is_ok() {})
+            .ok();
+        AudioCapture::start_with_metrics(chosen_dev.as_deref(), tx, move |m| {
+            let _ = app_level.emit(
+                "audio:level",
+                AudioLevelPayload {
+                    level: m.level,
+                    peak: m.peak,
+                    bands: m.bands,
+                    source: "mic_test",
+                },
+            );
+        })
+    })
+    .await
+    .map_err(|e| format!("Сбой запуска теста микрофона: {e}"))??;
+
+    if let Ok(mut guard) = state.mic_test.lock() {
+        *guard = Some(capture);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn stop_mic_test(app: AppHandle, state: State<'_, AppState>) {
+    stop_mic_test_internal(&state);
+    let _ = app.emit(
+        "audio:level",
+        AudioLevelPayload {
+            level: 0.0,
+            peak: 0.0,
+            bands: [0.0; audio::VOICE_SPECTRUM_BANDS],
+            source: "mic_test",
+        },
+    );
 }
 
 #[tauri::command]
@@ -1076,19 +1723,63 @@ pub async fn translate_text(
 ) -> Result<String, String> {
     let seq = state.translate_seq.fetch_add(1, Ordering::AcqRel) + 1;
     let ai = state.ai.clone();
-    let threads = state
+    let settings = state
         .settings
         .lock()
-        .map(|s| s.cpu_threads)
-        .unwrap_or(8);
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let record_history = req.record_history.unwrap_or(true);
     let app_clone = app.clone();
 
     let result = tokio::task::spawn_blocking(move || {
         let _job = ai.begin_job();
         let started = Instant::now();
-        let tr = ai.get_or_load_translator(&req.src_lang, &req.tgt_lang, threads)?;
+
+        let (resolved_src, was_auto) =
+            if req.src_lang.trim().is_empty() || req.src_lang.eq_ignore_ascii_case("auto") {
+                (
+                    translator::detect_text_language(
+                        &req.text,
+                        &settings.default_src_lang,
+                        &req.tgt_lang,
+                    ),
+                    true,
+                )
+            } else {
+                (req.src_lang.clone(), false)
+            };
+
+        let norm_src = resolved_src.trim().replace('_', "-").to_ascii_lowercase();
+        let norm_tgt = req.tgt_lang.trim().replace('_', "-").to_ascii_lowercase();
+        let same_exact_locale = norm_src == norm_tgt;
+        let same_auto_default_locale = was_auto
+            && translator::base_lang_code(&resolved_src)
+                .eq_ignore_ascii_case(translator::base_lang_code(&req.tgt_lang))
+            && tinytranslate::ctrl_mask_for_locale(&req.tgt_lang) == 0;
+
+        if same_exact_locale || same_auto_default_locale {
+            let ms = started.elapsed().as_millis() as u64;
+            let _ = app_clone.emit(
+                "translate:chunk",
+                TranslateChunkPayload {
+                    request_id: req.request_id,
+                    text: req.text.clone(),
+                    done: true,
+                    elapsed_ms: ms,
+                    detected_src_lang: was_auto.then(|| resolved_src.clone()),
+                },
+            );
+            return Ok::<(String, String, String, String), String>((
+                resolved_src,
+                req.tgt_lang,
+                req.text.clone(),
+                req.text,
+            ));
+        }
+
+        let tr = ai.get_or_load_translator(&resolved_src, &req.tgt_lang, settings.cpu_threads)?;
         let params = TranslateParams {
-            src_lang: req.src_lang.clone(),
+            src_lang: resolved_src.clone(),
             tgt_lang: req.tgt_lang.clone(),
             text: req.text.clone(),
             is_html: req.is_html,
@@ -1100,6 +1791,7 @@ pub async fn translate_text(
         };
         let rid = req.request_id.clone();
         let app_s = app_clone.clone();
+        let auto_badge = was_auto.then(|| resolved_src.clone());
         let out = translator::translate_stream_blocking(&tr, &req.text, &params, |partial| {
             let _ = app_s.emit(
                 "translate:chunk",
@@ -1108,6 +1800,7 @@ pub async fn translate_text(
                     text: partial.to_string(),
                     done: false,
                     elapsed_ms: started.elapsed().as_millis() as u64,
+                    detected_src_lang: auto_badge.clone(),
                 },
             );
         });
@@ -1119,10 +1812,11 @@ pub async fn translate_text(
                 text: out.clone(),
                 done: true,
                 elapsed_ms: ms,
+                detected_src_lang: auto_badge,
             },
         );
         Ok::<(String, String, String, String), String>((
-            req.src_lang,
+            resolved_src,
             req.tgt_lang,
             req.text,
             out,
@@ -1131,13 +1825,319 @@ pub async fn translate_text(
     .await
     .map_err(|e| format!("Задача перевода прервана: {e}"))??;
 
-    // Only persist the most recent translation request if several fired back-to-back.
-    if state.translate_seq.load(Ordering::Acquire) == seq {
+    if record_history && state.translate_seq.load(Ordering::Acquire) == seq {
         let (src_l, tgt_l, src_t, out_t) = result.clone();
         push_history(&state, "translate", &src_l, &tgt_l, &src_t, &out_t);
     }
     emit_ram_status(&app, &state);
     Ok(result.3)
+}
+
+#[tauri::command]
+pub async fn transcribe_media_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    opts: FileTranscribeOptions,
+) -> Result<FileTranscriptionResult, String> {
+    let Some(_guard) = AtomicBusyGuard::try_acquire(&state.media_busy) else {
+        return Err("Расшифровка другого файла уже выполняется.".to_string());
+    };
+
+    if !state.ai.model_manager().is_starter_ready() {
+        return Err("Стартовые модели не загружены. Скачайте их в главном окне (~95 МБ).".to_string());
+    }
+
+    state.media_cancel.store(false, Ordering::SeqCst);
+    let cancel_flag = state.media_cancel.clone();
+    let ai = state.ai.clone();
+    let settings = state
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let app_work = app.clone();
+    let job_id = Uuid::new_v4().to_string();
+    let translate_to_history = opts.translate_to.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<FileTranscriptionResult, String> {
+        let _job = ai.begin_job();
+        let started = Instant::now();
+        let path = PathBuf::from(&opts.path);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("audio")
+            .to_string();
+
+        let load_lang = if opts.lang.trim().is_empty() || opts.lang.eq_ignore_ascii_case("auto") {
+            "ru"
+        } else {
+            opts.lang.as_str()
+        };
+        let (asr_models, lid_model) = ai.get_or_load_asr(load_lang, settings.cpu_threads)?;
+
+        let app_dec = app_work.clone();
+        let jid_dec = job_id.clone();
+        let fname_dec = file_name.clone();
+        let (samples_16k, decoder_used) =
+            media::decode_media_to_16k_mono(&path, &cancel_flag, move |pct| {
+                let _ = app_dec.emit(
+                    "media:progress",
+                    MediaProgressPayload {
+                        job_id: jid_dec.clone(),
+                        file_name: fname_dec.clone(),
+                        stage: "decoding".to_string(),
+                        percent: (pct * 0.25).clamp(0.0, 25.0),
+                        segments_count: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        error: None,
+                    },
+                );
+            })?;
+
+        let phrases = if settings.vocab_enabled {
+            settings.custom_vocab.clone()
+        } else {
+            Vec::new()
+        };
+
+        let app_asr = app_work.clone();
+        let jid_asr = job_id.clone();
+        let fname_asr = file_name.clone();
+        let (full_text, segments, detected_lang, duration_ms) = media::transcribe_samples_16k(
+            &asr_models,
+            lid_model.as_ref(),
+            &samples_16k,
+            &opts.lang,
+            &phrases,
+            &cancel_flag,
+            move |pct, seg_cnt| {
+                let _ = app_asr.emit(
+                    "media:progress",
+                    MediaProgressPayload {
+                        job_id: jid_asr.clone(),
+                        file_name: fname_asr.clone(),
+                        stage: "transcribing".to_string(),
+                        percent: (25.0 + pct * 0.65).clamp(25.0, 90.0),
+                        segments_count: seg_cnt,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        error: None,
+                    },
+                );
+            },
+        )?;
+
+        let mut translated_text: Option<String> = None;
+        if let Some(ref tgt) = opts
+            .translate_to
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        {
+            if !full_text.is_empty()
+                && !translator::base_lang_code(&detected_lang)
+                    .eq_ignore_ascii_case(translator::base_lang_code(tgt))
+            {
+                let _ = app_work.emit(
+                    "media:progress",
+                    MediaProgressPayload {
+                        job_id: job_id.clone(),
+                        file_name: file_name.clone(),
+                        stage: "translating".to_string(),
+                        percent: 93.0,
+                        segments_count: segments.len(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        error: None,
+                    },
+                );
+                let tr = ai.get_or_load_translator(
+                    translator::base_lang_code(&detected_lang),
+                    tgt,
+                    settings.cpu_threads,
+                )?;
+                let params = TranslateParams {
+                    src_lang: detected_lang.clone(),
+                    tgt_lang: tgt.clone(),
+                    text: full_text.clone(),
+                    is_html: false,
+                    beam: settings.translate_beam,
+                    tone: "neutral".to_string(),
+                    speaker_gender: "none".to_string(),
+                    addressee_gender: "none".to_string(),
+                    plural_you: false,
+                };
+                let tr_out = translator::translate_stream_blocking(&tr, &full_text, &params, |_| {});
+                if !tr_out.trim().is_empty() {
+                    translated_text = Some(tr_out);
+                }
+            }
+        }
+
+        let (processing_ms, speedup_x) = media::compute_speedup_x(duration_ms, started);
+
+        let _ = app_work.emit(
+            "media:progress",
+            MediaProgressPayload {
+                job_id,
+                file_name: file_name.clone(),
+                stage: "done".to_string(),
+                percent: 100.0,
+                segments_count: segments.len(),
+                elapsed_ms: processing_ms,
+                error: None,
+            },
+        );
+
+        Ok(FileTranscriptionResult {
+            file_name,
+            file_path: opts.path,
+            duration_ms,
+            processing_ms,
+            speedup_x,
+            detected_lang,
+            full_text,
+            translated_text,
+            segments,
+            decoder_used,
+        })
+    })
+    .await
+    .map_err(|e| format!("Сбой задачи расшифровки файла: {e}"))??;
+
+    if !res.full_text.is_empty() {
+        let tgt = translate_to_history
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "none")
+            .unwrap_or(&res.detected_lang);
+        let saved_out = res.translated_text.as_deref().unwrap_or(&res.full_text);
+        push_history(
+            &state,
+            "file",
+            &res.detected_lang,
+            tgt,
+            &format!("[{}] {}", res.file_name, res.full_text),
+            saved_out,
+        );
+    }
+    emit_ram_status(&app, &state);
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn cancel_media_transcription(state: State<'_, AppState>) {
+    state.media_cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub async fn start_ocr_capture(app: AppHandle) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || start_ocr_capture_internal(&app))
+        .await
+        .map_err(|e| format!("Сбой запуска OCR: {e}"))?
+}
+
+#[tauri::command]
+pub fn cancel_ocr_capture(app: AppHandle) {
+    hide_ocr_window(&app);
+}
+
+#[tauri::command]
+pub async fn submit_ocr_selection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rect: OcrRegionRequest,
+) -> Result<OcrResult, String> {
+    let snapshot = state
+        .ocr_snapshot
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .ok_or_else(|| "Снимок экрана для OCR устарел. Повторите выделение.".to_string())?;
+
+    hide_ocr_window(&app);
+
+    let settings = state
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+
+    let started = Instant::now();
+    let sel = OcrSelectionRect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        scale_factor: rect.scale_factor,
+    };
+
+    let recognized = tokio::task::spawn_blocking(move || ocr::recognize_region_text(&snapshot, &sel))
+        .await
+        .map_err(|e| format!("Сбой задачи OCR: {e}"))??;
+
+    let clean = recognized.trim().to_string();
+    if clean.is_empty() {
+        return Err("На выбранном участке экрана не удалось распознать текст.".to_string());
+    }
+
+    let detected_lang = translator::detect_text_language(
+        &clean,
+        &settings.default_src_lang,
+        &settings.default_tgt_lang,
+    );
+    let tgt_lang = if translator::base_lang_code(&detected_lang)
+        .eq_ignore_ascii_case(translator::base_lang_code(&settings.default_tgt_lang))
+    {
+        if detected_lang == "ru" {
+            "en".to_string()
+        } else {
+            "ru".to_string()
+        }
+    } else {
+        settings.default_tgt_lang.clone()
+    };
+
+    // Open the recognized text inside the floating quick-translate Popover right near the cursor!
+    translate_into_popover(&app, clean.clone(), "ocr");
+
+    Ok(OcrResult {
+        recognized_text: clean,
+        detected_lang,
+        translated_text: None,
+        tgt_lang,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[tauri::command]
+pub async fn start_live_subtitles(app: AppHandle, opts: SubtitlesOptions) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || start_live_subtitles_internal(&app, opts))
+        .await
+        .map_err(|e| format!("Сбой запуска субтитров: {e}"))?
+}
+
+#[tauri::command]
+pub fn pause_live_subtitles(app: AppHandle, state: State<'_, AppState>, paused: bool) {
+    if let Ok(guard) = state.subtitles.lock() {
+        if let Some(ref sess) = *guard {
+            sess.set_paused(paused);
+            let _ = app.emit("subtitles:state", sess.state_payload());
+        }
+    }
+}
+
+#[tauri::command]
+pub fn stop_live_subtitles(app: AppHandle) {
+    stop_live_subtitles_internal(&app);
+}
+
+#[tauri::command]
+pub async fn check_app_update(app: AppHandle) -> Result<AppUpdateInfo, String> {
+    updater::check_for_update(&app).await
+}
+
+#[tauri::command]
+pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
+    updater::download_and_install_update(&app).await
 }
 
 #[tauri::command]
@@ -1253,4 +2253,31 @@ pub fn open_text_in_studio(
             tab: tab.to_string(),
         },
     );
+}
+
+#[tauri::command]
+pub async fn save_export_file(path: String, content: String) -> Result<(), String> {
+    if content.len() > 16 * 1024 * 1024 {
+        return Err("Размер экспортируемого текста превышает лимит 16 МБ.".to_string());
+    }
+    let target = std::path::PathBuf::from(path.trim());
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "txt" && ext != "srt" {
+        return Err("Разрешён экспорт только в файлы .txt или .srt.".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                return Err("Целевая папка для сохранения не существует.".to_string());
+            }
+        }
+        std::fs::write(&target, content.as_bytes())
+            .map_err(|e| format!("Не удалось записать файл {}: {e}", target.display()))
+    })
+    .await
+    .map_err(|e| format!("Сбой задачи сохранения файла: {e}"))?
 }

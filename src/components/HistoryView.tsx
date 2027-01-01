@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   clearUnpinnedHistory,
   copyText,
@@ -8,16 +8,46 @@ import {
 } from '../lib/tauri';
 import type { HistoryEntry, HistoryKind } from '../types';
 import { formatLangShort } from '../types';
+import {
+  CloseIcon,
+  HistoryClockIcon,
+  PinIcon,
+  SearchIcon,
+  SparklesIcon,
+  TrashIcon,
+} from './ui/Icons';
+import SegmentedControl from './ui/SegmentedControl';
+import TactileCopyButton from './ui/TactileCopyButton';
 
 interface HistoryViewProps {
   onOpenInStudio: (entry: HistoryEntry) => void;
   onToast: (msg: string) => void;
 }
 
+type HistoryCategory = 'all' | 'voice' | 'translate' | 'media';
+
 function kindBadgeLabel(kind: HistoryKind): string {
-  if (kind === 'voice_en') return 'Голос → EN';
-  if (kind === 'translate') return 'Перевод';
-  return 'Голос';
+  switch (kind) {
+    case 'voice_en':
+      return 'Голос → EN';
+    case 'translate':
+      return 'Перевод';
+    case 'file':
+      return 'Файл';
+    case 'ocr':
+      return 'OCR экрана';
+    case 'subtitles':
+      return 'Субтитры ПК';
+    default:
+      return 'Голос';
+  }
+}
+
+function matchesCategory(kind: HistoryKind, cat: HistoryCategory): boolean {
+  if (cat === 'all') return true;
+  if (cat === 'voice') return kind === 'voice' || kind === 'voice_en';
+  if (cat === 'translate') return kind === 'translate';
+  return kind === 'file' || kind === 'ocr' || kind === 'subtitles';
 }
 
 function formatCreatedAt(iso: string): string {
@@ -35,20 +65,24 @@ function formatCreatedAt(iso: string): string {
 
 export default function HistoryView({ onOpenInStudio, onToast }: HistoryViewProps) {
   const [query, setQuery] = useState('');
+  const [category, setCategory] = useState<HistoryCategory>('all');
   const [items, setItems] = useState<HistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const load = useCallback(async (search: string) => {
-    setLoading(true);
-    try {
-      const next = await listHistory(search.trim() || undefined);
-      setItems(next);
-    } catch {
-      onToast('Не удалось загрузить историю');
-    } finally {
-      setLoading(false);
-    }
-  }, [onToast]);
+  const load = useCallback(
+    async (search: string) => {
+      setLoading(true);
+      try {
+        const next = await listHistory(search.trim() || undefined);
+        setItems(next);
+      } catch {
+        onToast('Не удалось загрузить историю');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onToast]
+  );
 
   useEffect(() => {
     const id = window.setTimeout(() => {
@@ -56,6 +90,11 @@ export default function HistoryView({ onOpenInStudio, onToast }: HistoryViewProp
     }, 120);
     return () => window.clearTimeout(id);
   }, [query, load]);
+
+  const visibleItems = useMemo(
+    () => items.filter((item) => matchesCategory(item.kind, category)),
+    [items, category]
+  );
 
   const handleTogglePin = async (id: string) => {
     try {
@@ -90,15 +129,17 @@ export default function HistoryView({ onOpenInStudio, onToast }: HistoryViewProp
     try {
       await copyText(text);
       onToast('Скопировано из истории');
+      return true;
     } catch {
       onToast('Не удалось скопировать');
+      return false;
     }
   };
 
   const hasUnpinned = items.some((i) => !i.pinned);
 
   return (
-    <div className="tab-panel" role="tabpanel" aria-label="История">
+    <section className="tab-panel" aria-label="История">
       <div className="panel-header">
         <div>
           <h1 className="panel-title">История</h1>
@@ -108,28 +149,67 @@ export default function HistoryView({ onOpenInStudio, onToast }: HistoryViewProp
           type="button"
           className="btn btn-sm"
           disabled={!hasUnpinned}
-          onClick={handleClearUnpinned}
+          onClick={() => void handleClearUnpinned()}
         >
-          Очистить незакреплённые
+          <TrashIcon size={13} />
+          <span>Очистить незакреплённые</span>
         </button>
       </div>
 
-      <input
-        type="search"
-        className="search-input"
-        placeholder="Поиск по промптам и переводам..."
-        aria-label="Поиск по истории"
-        value={query}
-        onChange={(e) => setQuery(e.target.value)}
-      />
+      <div className="history-toolbar">
+        <SegmentedControl<HistoryCategory>
+          ariaLabel="Фильтр истории по типу"
+          size="sm"
+          value={category}
+          onChange={setCategory}
+          options={[
+            { value: 'all', label: 'Все' },
+            { value: 'voice', label: 'Голос' },
+            { value: 'translate', label: 'Переводы' },
+            { value: 'media', label: 'Файлы и экран' },
+          ]}
+        />
+        <span className="meta-count tabular">{`Записей: ${visibleItems.length}`}</span>
+      </div>
+
+      <div className="search-input-wrap">
+        <span className="search-input-icon" aria-hidden="true">
+          <SearchIcon size={14} />
+        </span>
+        <input
+          type="search"
+          className="search-input"
+          placeholder="Поиск по промптам, расшифровкам и переводам…"
+          aria-label="Поиск по истории"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        {query && (
+          <button
+            type="button"
+            className="search-clear-btn"
+            aria-label="Очистить поиск"
+            title="Очистить поиск"
+            onClick={() => setQuery('')}
+          >
+            <CloseIcon size={11.5} />
+          </button>
+        )}
+      </div>
 
       <div className="history-list" aria-live="polite">
         {loading && items.length === 0 ? (
-          <div className="card empty-state">Загрузка истории…</div>
-        ) : items.length === 0 ? (
-          <div className="card empty-state">Ничего не найдено</div>
+          <div className="card empty-state">
+            <HistoryClockIcon size={22} />
+            <span>Загрузка истории…</span>
+          </div>
+        ) : visibleItems.length === 0 ? (
+          <div className="card empty-state">
+            <HistoryClockIcon size={22} />
+            <span>Записей в этой категории пока нет</span>
+          </div>
         ) : (
-          items.map((entry) => (
+          visibleItems.map((entry) => (
             <article
               key={entry.id}
               className={`history-item${entry.pinned ? ' pinned' : ''}`}
@@ -147,34 +227,34 @@ export default function HistoryView({ onOpenInStudio, onToast }: HistoryViewProp
                 <div className="history-actions">
                   <button
                     type="button"
-                    className="btn btn-xs"
+                    className={`btn btn-xs${entry.pinned ? ' btn-primary' : ''}`}
                     aria-pressed={entry.pinned}
-                    onClick={() => handleTogglePin(entry.id)}
+                    onClick={() => void handleTogglePin(entry.id)}
                   >
-                    {entry.pinned ? 'Закреплено' : 'Закрепить'}
+                    <PinIcon size={12} />
+                    <span>{entry.pinned ? 'Закреплено' : 'Закрепить'}</span>
                   </button>
                   <button
                     type="button"
                     className="btn btn-xs"
                     onClick={() => onOpenInStudio(entry)}
                   >
-                    В студию
+                    <SparklesIcon size={12} />
+                    <span>В студию</span>
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={() => handleCopy(entry.result_text)}
-                  >
-                    Копировать
-                  </button>
+                  <TactileCopyButton
+                    size="xs"
+                    label="Копировать"
+                    onCopy={() => handleCopy(entry.result_text)}
+                  />
                   <button
                     type="button"
                     className="btn btn-xs btn-danger-ghost"
                     aria-label="Удалить запись"
-                    title="Удалить"
-                    onClick={() => handleDelete(entry.id)}
+                    title="Удалить запись"
+                    onClick={() => void handleDelete(entry.id)}
                   >
-                    ✕
+                    <TrashIcon size={12.5} />
                   </button>
                 </div>
               </div>
@@ -186,6 +266,6 @@ export default function HistoryView({ onOpenInStudio, onToast }: HistoryViewProp
           ))
         )}
       </div>
-    </div>
+    </section>
   );
 }

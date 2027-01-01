@@ -2,11 +2,15 @@ pub mod asr;
 pub mod audio;
 pub mod commands;
 pub mod hotkeys;
+pub mod loopback;
+pub mod media;
 pub mod memory;
 pub mod models;
+pub mod ocr;
 pub mod storage;
-pub mod tray;
 pub mod translator;
+pub mod tray;
+pub mod updater;
 pub mod win32;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,13 +21,15 @@ use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 use crate::commands::{
-    cancel_dictation_internal, emit_ram_status, show_main_window, start_dictation_internal,
-    stop_dictation_internal, sync_autostart, trigger_translate_selection, AppState,
-    DictationPhase, StartDictationOpts,
+    cancel_dictation_internal, emit_ram_status, hide_ocr_window, open_main_window_tab,
+    show_main_window, start_dictation_internal, start_ocr_capture_internal,
+    stop_dictation_internal, stop_live_subtitles_internal, sync_autostart,
+    toggle_live_subtitles_internal, trigger_translate_selection, AppState, DictationPhase,
+    StartDictationOpts,
 };
 use crate::hotkeys::{
-    HotkeyManager, HotkeyStatus, ACTION_OPEN_STUDIO, ACTION_QUICK_DICTATE,
-    ACTION_QUICK_DICTATE_EN, ACTION_TRANSLATE_SELECTION,
+    HotkeyManager, HotkeyStatus, ACTION_LIVE_SUBTITLES, ACTION_OCR_CAPTURE, ACTION_OPEN_STUDIO,
+    ACTION_QUICK_DICTATE, ACTION_QUICK_DICTATE_EN, ACTION_TRANSLATE_SELECTION,
 };
 use crate::memory::AiRuntime;
 use crate::models::ModelManager;
@@ -44,7 +50,10 @@ fn handle_hotkey_action(app: &AppHandle, action: &str, is_pressed: bool) {
                 .map(|g| {
                     (
                         matches!(*g, DictationPhase::Idle),
-                        matches!(*g, DictationPhase::Recording(_) | DictationPhase::Starting { .. }),
+                        matches!(
+                            *g,
+                            DictationPhase::Recording(_) | DictationPhase::Starting { .. }
+                        ),
                     )
                 })
                 .unwrap_or((true, false));
@@ -110,6 +119,18 @@ fn handle_hotkey_action(app: &AppHandle, action: &str, is_pressed: bool) {
         ACTION_TRANSLATE_SELECTION if is_pressed => {
             trigger_translate_selection(app);
         }
+        ACTION_OCR_CAPTURE if is_pressed => {
+            let app_c = app.clone();
+            std::thread::spawn(move || {
+                let _ = start_ocr_capture_internal(&app_c);
+            });
+        }
+        ACTION_LIVE_SUBTITLES if is_pressed => {
+            let app_c = app.clone();
+            std::thread::spawn(move || {
+                let _ = toggle_live_subtitles_internal(&app_c);
+            });
+        }
         ACTION_OPEN_STUDIO if is_pressed => {
             show_main_window(app);
         }
@@ -157,6 +178,11 @@ pub fn run() {
         hotkeys: Mutex::new(HotkeyManager::new()),
         hotkey_statuses: Mutex::new(Vec::new()),
         dictation: Mutex::new(DictationPhase::Idle),
+        mic_test: Mutex::new(None),
+        subtitles: Mutex::new(None),
+        ocr_snapshot: Mutex::new(None),
+        media_cancel: Arc::new(AtomicBool::new(false)),
+        media_busy: AtomicBool::new(false),
         last_target_hwnd: Mutex::new(0),
         explicit_exit: AtomicBool::new(false),
         download_busy: AtomicBool::new(false),
@@ -168,6 +194,8 @@ pub fn run() {
             show_main_window(app);
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -186,6 +214,9 @@ pub fn run() {
             commands::cancel_download,
             commands::delete_model,
             commands::list_audio_devices,
+            commands::list_loopback_devices,
+            commands::start_mic_test,
+            commands::stop_mic_test,
             commands::start_dictation,
             commands::set_dictation_translate,
             commands::stop_dictation,
@@ -193,6 +224,16 @@ pub fn run() {
             commands::paste_result,
             commands::copy_text,
             commands::translate_text,
+            commands::transcribe_media_file,
+            commands::cancel_media_transcription,
+            commands::start_ocr_capture,
+            commands::cancel_ocr_capture,
+            commands::submit_ocr_selection,
+            commands::start_live_subtitles,
+            commands::pause_live_subtitles,
+            commands::stop_live_subtitles,
+            commands::check_app_update,
+            commands::install_app_update,
             commands::list_history,
             commands::toggle_history_pin,
             commands::delete_history_entry,
@@ -203,17 +244,26 @@ pub fn run() {
             commands::hide_popover,
             commands::replace_selection,
             commands::open_text_in_studio,
+            commands::save_export_file,
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                if window.label() == "capsule" {
-                    cancel_dictation_internal(window.app_handle());
+                match window.label() {
+                    "capsule" => cancel_dictation_internal(window.app_handle()),
+                    "ocr" => hide_ocr_window(window.app_handle()),
+                    "subtitles" => stop_live_subtitles_internal(window.app_handle()),
+                    _ => {}
                 }
                 let _ = window.hide();
             }
         })
         .setup(move |app| {
+            #[cfg(desktop)]
+            let _ = app
+                .handle()
+                .plugin(tauri_plugin_updater::Builder::new().build());
+
             let handle = app.handle().clone();
 
             // Apply Windows 11 Mica / Acrylic vibrancy
@@ -234,12 +284,13 @@ pub fn run() {
             if let Some(pop_win) = app.get_webview_window("popover") {
                 apply_window_vibrancy(&pop_win, VibrancyKind::Acrylic, is_dark);
             }
+            if let Some(sub_win) = app.get_webview_window("subtitles") {
+                apply_window_vibrancy(&sub_win, VibrancyKind::Acrylic, is_dark);
+            }
 
-            // Sync autostart registry flag
             sync_autostart(&handle, settings.autostart);
 
-            // Build ShareX-style system tray
-            let _ = tray::build_tray(&handle, |tray_app, menu_id| match menu_id {
+            let _ = tray::build_tray(&handle, &settings.hotkeys, |tray_app, menu_id| match menu_id {
                 tray::MENU_DICTATE => {
                     let prev_hwnd = capture_foreground_window();
                     let st = tray_app.state::<AppState>();
@@ -295,6 +346,19 @@ pub fn run() {
                     });
                 }
                 tray::MENU_TRANSLATE => trigger_translate_selection(tray_app),
+                tray::MENU_OCR => {
+                    let app_c = tray_app.clone();
+                    std::thread::spawn(move || {
+                        let _ = start_ocr_capture_internal(&app_c);
+                    });
+                }
+                tray::MENU_SUBTITLES => {
+                    let app_c = tray_app.clone();
+                    std::thread::spawn(move || {
+                        let _ = toggle_live_subtitles_internal(&app_c);
+                    });
+                }
+                tray::MENU_MEDIA_FILE => open_main_window_tab(tray_app, "media"),
                 tray::MENU_OPEN_STUDIO => show_main_window(tray_app),
                 tray::MENU_UNLOAD_RAM => {
                     let st = tray_app.state::<AppState>();
@@ -305,12 +369,13 @@ pub fn run() {
                     let st = tray_app.state::<AppState>();
                     st.explicit_exit.store(true, Ordering::Release);
                     cancel_dictation_internal(tray_app);
+                    stop_live_subtitles_internal(tray_app);
+                    hide_ocr_window(tray_app);
                     tray_app.exit(0);
                 }
                 _ => {}
             })?;
 
-            // Register global shortcuts individually (gracefully reporting conflicts)
             {
                 let st = handle.state::<AppState>();
                 if let Ok(mut mgr) = st.hotkeys.lock() {
@@ -321,7 +386,6 @@ pub fn run() {
                 };
             }
 
-            // Periodic idle RAM unload & telemetry emitter (every 30 s)
             let idle_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(30));

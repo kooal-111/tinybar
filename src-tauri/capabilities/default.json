@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for TinyBar main, capsule, and popover windows",
-  "windows": ["main", "capsule", "popover"],
+  "description": "Default capability for TinyBar main, capsule, popover, ocr, and subtitles windows",
+  "windows": ["main", "capsule", "popover", "ocr", "subtitles"],
   "permissions": [
     "core:default",
     "core:event:default",
@@ -12,6 +12,10 @@
     "core:window:allow-show",
     "core:window:allow-minimize",
     "core:window:allow-set-focus",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-ignore-cursor-events",
+    "dialog:default",
+    "process:default",
+    "updater:default"
   ]
 }
