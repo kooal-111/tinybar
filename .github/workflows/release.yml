@@ -193,6 +193,24 @@ jobs:
             export APPIMAGE_EXTRACT_AND_RUN=1
           fi
 
+          # GitHub Actions exports unset secrets as empty strings (VAR=""), whereas
+          # Tauri CLI checks variable presence (`env::var(...) == Ok(...)`). Unset any
+          # empty optional signing variables so macOS ad-hoc signing (`-`) works cleanly.
+          for opt_var in \
+            WINDOWS_CERTIFICATE_PASSWORD \
+            TAURI_SIGNING_PRIVATE_KEY \
+            TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+            APPLE_CERTIFICATE \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_ID \
+            APPLE_PASSWORD \
+            APPLE_TEAM_ID; do
+            if [ -z "${!opt_var:-}" ]; then
+              unset "$opt_var"
+            fi
+          done
+
           EXTRA_ARGS=()
           if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
             echo "Notice: TAURI_SIGNING_PRIVATE_KEY is not configured; disabling createUpdaterArtifacts for this build."
@@ -203,7 +221,7 @@ jobs:
             EXTRA_ARGS+=(--config "$WIN_SIGN_CONFIG")
           fi
 
-          if [ "$MATRIX_OS" = "macos-latest" ] && [ -z "${APPLE_CERTIFICATE:-}" ]; then
+          if [ "$MATRIX_OS" = "macos-latest" ] && [ -z "${APPLE_CERTIFICATE:-}" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
             export APPLE_SIGNING_IDENTITY="-"
           fi
 
