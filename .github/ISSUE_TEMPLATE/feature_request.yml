@@ -1,0 +1,47 @@
+name: Feature request
+description: Suggest an improvement, new workflow, language option, or UI refinement for TinyBar
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What workflow is missing or harder than it should be today?
+      placeholder: Describe the use case you're trying to solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like TinyBar to behave?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Dictation / Capsule
+        - Quick Translate Popover
+        - Prompt Studio
+        - Translator
+        - Audio DSP / VAD / Auto-LID
+        - Models & Storage
+        - Hotkeys & Tray
+        - Platform Support (Windows / macOS / Linux)
+        - Documentation
+        - Other
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Alignment check
+      options:
+        - label: This feature can work fully offline (no cloud inference or telemetry).
+          required: false
+        - label: I searched existing issues to avoid duplicates.
+          required: false

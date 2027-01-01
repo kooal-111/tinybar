@@ -217,7 +217,20 @@ pub fn show_capsule_window(app: &AppHandle) {
         let scale = win.scale_factor().unwrap_or(1.0);
         let phys_w = (640.0 * scale).round() as i32;
         let phys_h = (84.0 * scale).round() as i32;
+        #[cfg(windows)]
         let (x, y) = win32::get_capsule_bottom_center_pos(phys_w, phys_h);
+        #[cfg(not(windows))]
+        let (x, y) = if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+            let pos = mon.position();
+            let sz = mon.size();
+            let margin = (48.0 * scale).round() as i32;
+            (
+                pos.x + ((sz.width as i32 - phys_w) / 2).max(0),
+                pos.y + (sz.height as i32 - phys_h - margin).max(0),
+            )
+        } else {
+            win32::get_capsule_bottom_center_pos(phys_w, phys_h)
+        };
         let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
         let _ = win.show();
     }
@@ -234,7 +247,19 @@ pub fn show_popover_window(app: &AppHandle) {
         let scale = win.scale_factor().unwrap_or(1.0);
         let phys_w = (404.0 * scale).round() as i32;
         let phys_h = (310.0 * scale).round() as i32;
+        #[cfg(windows)]
         let (x, y) = win32::get_cursor_monitor_clamped_pos(phys_w, phys_h);
+        #[cfg(not(windows))]
+        let (x, y) = if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+            let pos = mon.position();
+            let sz = mon.size();
+            (
+                pos.x + ((sz.width as i32 - phys_w) / 2).max(0),
+                pos.y + ((sz.height as i32 - phys_h) / 2).max(0),
+            )
+        } else {
+            win32::get_cursor_monitor_clamped_pos(phys_w, phys_h)
+        };
         let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
         let _ = win.show();
         let _ = win.set_focus();

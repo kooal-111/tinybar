@@ -572,7 +572,7 @@ export default function SettingsModelsView({
       <div className="setting-row">
         <div className="setting-info">
           <span className="setting-name">Восстанавливать буфер обмена</span>
-          <span className="setting-desc">Возвращает исходный буфер через 200 мс после авто-вставки</span>
+          <span className="setting-desc">Возвращает исходный буфер через 650 мс после авто-вставки</span>
         </div>
         <button
           type="button"

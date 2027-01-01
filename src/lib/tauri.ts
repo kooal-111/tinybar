@@ -63,7 +63,7 @@ let mockSettings: AppSettings = {
   dictation_mode: 'toggle',
   pause_ms: 2000,
   auto_period_on_pause: false,
-  mic_device: 'HyperX QuadCast S',
+  mic_device: 'Default Microphone',
   cpu_threads: 8,
   idle_unload_minutes: 5,
   restore_clipboard: true,
@@ -536,7 +536,7 @@ export async function deleteModel(packId: string): Promise<void> {
 export async function listAudioDevices(): Promise<AudioDeviceInfo[]> {
   if (isTauri()) return invokeTauri<AudioDeviceInfo[]>('list_audio_devices');
   return [
-    { name: 'HyperX QuadCast S', is_default: true },
+    { name: 'Default Microphone', is_default: true },
     { name: 'По умолчанию Windows', is_default: false },
     { name: 'Realtek High Definition Audio', is_default: false },
   ];

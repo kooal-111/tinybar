@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
-const outDir = path.resolve('C:/Code/GitHub/tinybar/src-tauri/icons');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const outDir = path.resolve(__dirname, '../src-tauri/icons');
 fs.mkdirSync(outDir, { recursive: true });
 
 // CRC32 table for PNG chunks
@@ -194,19 +196,44 @@ function buildIco(pngEntries) {
   return Buffer.concat([header, ...dirEntries, ...pngEntries.map(e => e.data)]);
 }
 
+function buildIcns(entries) {
+  // entries: [{ type: 'ic07'|'ic08'|'ic09', data: Buffer }]
+  const chunks = entries.map(({ type, data }) => {
+    const header = Buffer.alloc(8);
+    header.write(type, 0, 4, 'ascii');
+    header.writeUInt32BE(8 + data.length, 4);
+    return Buffer.concat([header, data]);
+  });
+  const totalLen = 8 + chunks.reduce((sum, c) => sum + c.length, 0);
+  const fileHeader = Buffer.alloc(8);
+  fileHeader.write('icns', 0, 4, 'ascii');
+  fileHeader.writeUInt32BE(totalLen, 4);
+  return Buffer.concat([fileHeader, ...chunks]);
+}
+
 const p16 = renderIcon(16);
 const p32 = renderIcon(32);
 const p48 = renderIcon(48);
 const p64 = renderIcon(64);
 const p128 = renderIcon(128);
 const p256 = renderIcon(256);
+const p512 = renderIcon(512);
 const trayRec = renderIcon(32, { recording: true });
 
 fs.writeFileSync(path.join(outDir, '32x32.png'), p32);
 fs.writeFileSync(path.join(outDir, '128x128.png'), p128);
 fs.writeFileSync(path.join(outDir, '128x128@2x.png'), p256);
+fs.writeFileSync(path.join(outDir, '512x512.png'), p512);
 fs.writeFileSync(path.join(outDir, 'tray-idle.png'), p32);
 fs.writeFileSync(path.join(outDir, 'tray-recording.png'), trayRec);
+fs.writeFileSync(
+  path.join(outDir, 'icon.icns'),
+  buildIcns([
+    { type: 'ic07', data: p128 },
+    { type: 'ic08', data: p256 },
+    { type: 'ic09', data: p512 },
+  ])
+);
 fs.writeFileSync(
   path.join(outDir, 'icon.ico'),
   buildIco([

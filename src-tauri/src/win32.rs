@@ -28,7 +28,12 @@ pub fn capture_foreground_window() -> isize {
         let hwnd = unsafe { GetForegroundWindow() };
         hwnd.0 as isize
     }
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        // Non-zero sentinel so paste/selection workflows proceed on macOS/Linux.
+        1
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         0
     }
@@ -419,7 +424,33 @@ pub fn current_process_ram_mb() -> f64 {
             0.0
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+        {
+            if let Ok(s) = std::str::from_utf8(&out.stdout) {
+                if let Ok(kb) = s.trim().parse::<f64>() {
+                    return kb / 1024.0;
+                }
+            }
+        }
+        0.0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            if let Some(rss_pages) = statm.split_whitespace().nth(1) {
+                if let Ok(pages) = rss_pages.parse::<f64>() {
+                    return (pages * 4096.0) / (1024.0 * 1024.0);
+                }
+            }
+        }
+        0.0
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         0.0
     }
@@ -450,7 +481,20 @@ pub fn apply_window_vibrancy(
             debug!("Не удалось применить эффект {kind:?}: {err}");
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = is_dark;
+        let radius = match kind {
+            VibrancyKind::Mica | VibrancyKind::Acrylic => Some(12.0),
+        };
+        let _ = window_vibrancy::apply_vibrancy(
+            window,
+            window_vibrancy::NSVisualEffectMaterial::HudWindow,
+            None,
+            radius,
+        );
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (window, kind, is_dark);
     }
@@ -492,9 +536,44 @@ fn send_ctrl_c() -> Result<(), String> {
     send_ctrl_chord(VK_C)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn send_ctrl_c() -> Result<(), String> {
-    Err("Синтетический Ctrl+C поддерживается только на Windows.".to_string())
+    let status = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "tell application \"System Events\" to keystroke \"c\" using command down",
+        ])
+        .status()
+        .map_err(|e| format!("Failed to invoke osascript for Cmd+C: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Grant Accessibility permission to TinyBar in System Settings → Privacy & Security → Accessibility.".to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_ctrl_c() -> Result<(), String> {
+    if std::process::Command::new("xdotool")
+        .args(["key", "--clearmodifiers", "ctrl+c"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Ok(());
+    }
+    if std::process::Command::new("wtype")
+        .args(["-M", "ctrl", "c", "-m", "ctrl"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Ok(());
+    }
+    Err("Install xdotool (X11) or wtype (Wayland) for automatic selection capture.".to_string())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn send_ctrl_c() -> Result<(), String> {
+    Err("Synthetic Ctrl+C is not supported on this platform.".to_string())
 }
 
 #[cfg(windows)]
@@ -503,9 +582,44 @@ fn send_ctrl_v() -> Result<(), String> {
     send_ctrl_chord(VK_V)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn send_ctrl_v() -> Result<(), String> {
-    Err("Синтетический Ctrl+V поддерживается только на Windows.".to_string())
+    let status = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "tell application \"System Events\" to keystroke \"v\" using command down",
+        ])
+        .status()
+        .map_err(|e| format!("Failed to invoke osascript for Cmd+V: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Text copied to clipboard. Grant Accessibility permission for auto-paste.".to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_ctrl_v() -> Result<(), String> {
+    if std::process::Command::new("xdotool")
+        .args(["key", "--clearmodifiers", "ctrl+v"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Ok(());
+    }
+    if std::process::Command::new("wtype")
+        .args(["-M", "ctrl", "v", "-m", "ctrl"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Ok(());
+    }
+    Err("Text copied to clipboard. Install xdotool (X11) or wtype (Wayland) for auto-paste.".to_string())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn send_ctrl_v() -> Result<(), String> {
+    Err("Synthetic Ctrl+V is not supported on this platform.".to_string())
 }
 
 #[cfg(windows)]

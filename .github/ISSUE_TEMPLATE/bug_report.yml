@@ -1,0 +1,85 @@
+name: Bug report
+description: Report a crash, audio/ASR issue, translation bug, or unexpected behavior in TinyBar
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please do **not** paste personal paths, usernames, API keys, or private dictation transcripts.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+      placeholder: Describe what went wrong and what you expected instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Dictation / Capsule (Alt+Space)
+        - RU → EN Dictation (Alt+Shift+D)
+        - Quick Translate Popover (Alt+T)
+        - Prompt Studio
+        - Translator (82 languages / HTML)
+        - Audio DSP / Microphone
+        - Models & Downloads
+        - Hotkeys / Keyboard Layout
+        - Tray / Idle RAM Unloading
+        - Installer / Launch
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: TinyBar version
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Linux (X11)
+        - Linux (Wayland)
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware / Audio setup (optional)
+      description: CPU, RAM, and generic mic type (e.g. "USB mono interface, 48 kHz"). Avoid personal device names.
+      placeholder: "e.g. 8-core CPU, 16 GB RAM, stereo USB interface"
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps to trigger the issue.
+      placeholder: |
+        1. Open TinyBar / press Alt+Space
+        2. ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error messages (optional)
+      description: Redact any personal paths (use %LOCALAPPDATA% or ~).
+      render: shell
