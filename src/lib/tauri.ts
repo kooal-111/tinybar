@@ -61,6 +61,8 @@ let mockSettings: AppSettings = {
   theme: 'dark',
   dictation_lang: 'auto',
   dictation_mode: 'toggle',
+  pause_ms: 2000,
+  auto_period_on_pause: false,
   mic_device: 'HyperX QuadCast S',
   cpu_threads: 8,
   idle_unload_minutes: 5,

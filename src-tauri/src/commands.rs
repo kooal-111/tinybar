@@ -337,6 +337,8 @@ pub fn start_dictation_internal(
         let cancel_worker = cancel_flag.clone();
         let lang_req = opts.lang.clone();
         let mode_worker = opts.mode.clone();
+        let pause_ms = settings.pause_ms;
+        let auto_period_on_pause = settings.auto_period_on_pause;
 
         let worker = std::thread::Builder::new()
             .name("tinybar-asr".to_string())
@@ -345,6 +347,8 @@ pub fn start_dictation_internal(
                     asr_models,
                     lid_model,
                     lang_req,
+                    pause_ms,
+                    auto_period_on_pause,
                     chunk_rx,
                     stop_worker,
                     move |upd: TranscriptUpdate| {

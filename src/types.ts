@@ -31,6 +31,8 @@ export interface AppSettings {
   theme: ThemeMode;
   dictation_lang: string;
   dictation_mode: DictationMode;
+  pause_ms: number;
+  auto_period_on_pause: boolean;
   mic_device: string | null;
   cpu_threads: number;
   idle_unload_minutes: number;

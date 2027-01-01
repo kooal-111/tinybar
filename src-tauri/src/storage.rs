@@ -37,6 +37,8 @@ pub struct AppSettings {
     pub theme: String,
     pub dictation_lang: String,
     pub dictation_mode: String,
+    pub pause_ms: u32,
+    pub auto_period_on_pause: bool,
     pub mic_device: Option<String>,
     pub cpu_threads: usize,
     pub idle_unload_minutes: u32,
@@ -59,6 +61,8 @@ impl Default for AppSettings {
             theme: "system".to_string(),
             dictation_lang: "auto".to_string(),
             dictation_mode: "toggle".to_string(),
+            pause_ms: 2000,
+            auto_period_on_pause: false,
             mic_device: None,
             cpu_threads: default_threads,
             idle_unload_minutes: 5,
@@ -285,6 +289,8 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.theme = "dark".to_string();
         settings.cpu_threads = 6;
+        settings.pause_ms = 3500;
+        settings.auto_period_on_pause = true;
         settings.hotkeys.translate_selection = "Ctrl+Alt+T".to_string();
 
         storage.save_settings(&settings).expect("save settings");
@@ -292,6 +298,8 @@ mod tests {
 
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.cpu_threads, 6);
+        assert_eq!(loaded.pause_ms, 3500);
+        assert!(loaded.auto_period_on_pause);
         assert_eq!(loaded.hotkeys.translate_selection, "Ctrl+Alt+T");
         assert!(loaded.restore_clipboard);
 

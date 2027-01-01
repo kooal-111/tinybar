@@ -32,6 +32,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   theme: 'system',
   dictation_lang: 'auto',
   dictation_mode: 'toggle',
+  pause_ms: 2000,
+  auto_period_on_pause: false,
   mic_device: null,
   cpu_threads: 8,
   idle_unload_minutes: 5,

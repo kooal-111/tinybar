@@ -436,6 +436,49 @@ export default function SettingsModelsView({
 
       <div className="setting-row">
         <div className="setting-info">
+          <span className="setting-name">Пауза для конца фразы</span>
+          <span className="setting-desc">Сколько тишины ждать, прежде чем закрыть предложение</span>
+        </div>
+        <select
+          className="select"
+          aria-label="Пауза для конца фразы"
+          value={settings.pause_ms}
+          onChange={(e) =>
+            void onUpdateSettings({ ...settings, pause_ms: Number(e.target.value) })
+          }
+        >
+          <option value={0}>Только по кнопке стоп (не рвать фразы)</option>
+          <option value={1200}>Быстро (1,2 сек)</option>
+          <option value={2000}>Комфортно (2,0 сек)</option>
+          <option value={3500}>Неспешная диктовка (3,5 сек)</option>
+          <option value={480}>Как в Telegram (0,5 сек)</option>
+        </select>
+      </div>
+
+      <div className="setting-row">
+        <div className="setting-info">
+          <span className="setting-name">Авто-точка на паузах</span>
+          <span className="setting-desc">
+            Если выключено, знаки препинания ставит только сама модель по смыслу без принудительной точки на паузах
+          </span>
+        </div>
+        <button
+          type="button"
+          className={`switch${settings.auto_period_on_pause ? ' on' : ''}`}
+          role="switch"
+          aria-checked={settings.auto_period_on_pause}
+          aria-label="Авто-точка на паузах"
+          onClick={() =>
+            void onUpdateSettings({
+              ...settings,
+              auto_period_on_pause: !settings.auto_period_on_pause,
+            })
+          }
+        />
+      </div>
+
+      <div className="setting-row">
+        <div className="setting-info">
           <span className="setting-name">Микрофон (WASAPI)</span>
           <span className="setting-desc">Ресемплинг в 16 kHz mono с Silero VAD</span>
         </div>

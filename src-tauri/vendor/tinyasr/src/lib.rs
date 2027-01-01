@@ -265,11 +265,24 @@ pub struct Options {
     /// Save CPU in live sessions (for low/mid-range devices): run the end-of-turn head once per pause on a shorter
     /// window, count its time against the re-decode budget, and space out periodic re-decodes.
     pub low_cpu: bool,
+    /// Minimum continuous silence (ms) before the end-of-turn head can freeze a sentence.
+    /// `0` disables silence-based sentence freezing (manual stop only). Defaults to `480` (upstream behavior).
+    pub eou_pause_ms: u32,
+    /// Whether `end_sentence()` / `close_last()` should forcibly append a period (or `"..."`) on pauses/stop.
+    /// When `false`, only punctuation predicted naturally by the model is kept. Defaults to `true`.
+    pub auto_period_on_pause: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM, low_cpu: false }
+        Options {
+            clock: None,
+            decode_rtf: 0.1,
+            beam: DEFAULT_BEAM,
+            low_cpu: false,
+            eou_pause_ms: 480,
+            auto_period_on_pause: true,
+        }
     }
 }
 

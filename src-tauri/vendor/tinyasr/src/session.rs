@@ -489,7 +489,7 @@ impl<'m> Session<'m> {
             self.trim();
             return;
         };
-        if !is_end(&last.w, &self.m.asr.langs[self.lang]) {
+        if self.opt.auto_period_on_pause && !is_end(&last.w, &self.m.asr.langs[self.lang]) {
             last.w = crate::compat::cat_char(trim_trail(&last.w, &self.m.asr.langs[self.lang]), end_mark(&self.m.asr.langs[self.lang]));
         }
         self.freeze(self.open.len(), self.pos - FR, 0);
@@ -500,6 +500,9 @@ impl<'m> Session<'m> {
     /// a full stop (kept, or added); they were cut off mid-thought, "..." (the model writes a full stop on cut-off
     /// speech too: the audio it decodes ends in silence). ? ! and "..." stay. Without the head the text stays.
     fn close_last(&mut self) {
+        if !self.opt.auto_period_on_pause {
+            return;
+        }
         let lang = &self.m.asr.langs[self.lang];
         if self.open.last().is_none_or(|w| !open_end(&w.w, lang)) {
             return;
@@ -553,10 +556,12 @@ impl<'m> Session<'m> {
             self.spoke = true;
             self.eou = false;
             self.unfinished = false;
-        } else if self.spoke {
+        } else if self.spoke && self.opt.eou_pause_ms > 0 {
             let q = self.quiet + 1;
             self.quiet = q; // end_sentence reads where the pause began
             let head = self.m.asr.has_head();
+            let pause_frames = (self.opt.eou_pause_ms as i64 / 40).max(12);
+            let hard_frames = (pause_frames * 2).max(if head { 75 } else { 40 });
             let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
             if head && !self.opt.low_cpu && q == 6 {
                 let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
@@ -589,11 +594,13 @@ impl<'m> Session<'m> {
                         self.unfinished = !end;
                     }
                 }
-                self.eou = false;
-                if end {
+                self.eou = end;
+                if end && pause_frames == 12 {
+                    self.eou = false;
                     self.end_sentence();
                 }
-            } else if q == if head { 75 } else { 40 } {
+            } else if (self.eou && q == pause_frames) || q == hard_frames {
+                self.eou = false;
                 self.end_sentence();
             }
             self.quiet = q - 1;

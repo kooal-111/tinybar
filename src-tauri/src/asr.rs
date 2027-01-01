@@ -266,6 +266,8 @@ pub fn run_live_asr_worker(
     models: Arc<Models>,
     lid: Option<Arc<tinyasr::lid::Model>>,
     lang_request: String,
+    pause_ms: u32,
+    auto_period_on_pause: bool,
     audio_rx: Receiver<Vec<f32>>,
     stop_flag: Arc<AtomicBool>,
     on_update: impl Fn(TranscriptUpdate) + Send + 'static,
@@ -293,6 +295,8 @@ pub fn run_live_asr_worker(
             decode_rtf: 0.1,
             beam: tinyasr::DEFAULT_BEAM,
             low_cpu: false,
+            eou_pause_ms: pause_ms,
+            auto_period_on_pause,
         }
     };
 
