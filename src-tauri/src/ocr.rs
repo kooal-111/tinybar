@@ -2,7 +2,7 @@
 //!
 //! - Windows 10/11: Win32 GDI `BitBlt` + `CreateDIBSection` monitor snapshot with RAII GDI guards,
 //!   followed by offline WinRT `Windows::Media::Ocr::OcrEngine` recognition.
-//! - macOS: `screencapture` snapshot + Apple `Vision` (`VNRecognizeTextRequest` via `/usr/bin/swift`)
+//! - macOS: `screencapture` snapshot + Apple `Vision` (`VNRecognizeTextRequest`)
 //!   with `tesseract` fallback.
 //! - Linux: `grim` / `gnome-screenshot` snapshot + `tesseract` offline OCR.
 
@@ -900,18 +900,18 @@ fn pick_best_ocr_candidate(candidates: &[(String, String)]) -> String {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn recognize_bgra_unix(bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
-    let dir = private_ocr_dir()?;
-    let tmp_path = dir.path().join("crop.png");
-    fs::write(&tmp_path, encode_bgra_to_png(bgra, width, height)?)
-        .map_err(|e| format!("Не удалось записать временный PNG для OCR: {e}"))?;
-
+    let png = encode_bgra_to_png(bgra, width, height)?;
     #[cfg(target_os = "macos")]
-    let vision_empty = match recognize_vision(&tmp_path) {
-        Ok(text) if !text.is_empty() => return Ok(text),
-        Ok(_) => true,
-        Err(_) => false,
+    let vision_empty = match recognize_vision(&png) {
+        Some(text) if !text.is_empty() => return Ok(text),
+        Some(_) => true,
+        None => false,
     };
 
+    let dir = private_ocr_dir()?;
+    let tmp_path = dir.path().join("crop.png");
+    fs::write(&tmp_path, png)
+        .map_err(|e| format!("Не удалось записать временный PNG для OCR: {e}"))?;
     let timeout = Duration::from_secs(30);
     #[cfg(target_os = "linux")]
     let tesseract = "tesseract";
@@ -939,40 +939,41 @@ fn recognize_bgra_unix(bgra: &[u8], width: u32, height: u32) -> Result<String, S
             Err("Распознавание заняло слишком много времени. Выделите меньшую область.".into())
         }
         #[cfg(target_os = "macos")]
-        Err(_) => Err("Apple Vision недоступен. Установите инструменты командной строки Xcode или Tesseract с языками rus и eng.".into()),
+        Err(_) => Err("Apple Vision недоступен. Установите Tesseract с языками rus и eng.".into()),
         #[cfg(target_os = "linux")]
         Err(_) => Err("Не удалось выполнить OCR. Установите tesseract-ocr, tesseract-ocr-rus и tesseract-ocr-eng или соответствующие пакеты вашего дистрибутива.".into()),
     }
 }
 
 #[cfg(target_os = "macos")]
-fn recognize_vision(image: &std::path::Path) -> std::io::Result<String> {
-    let swift_script = r#"
-import Foundation
-import Vision
-import AppKit
+fn recognize_vision(png: &[u8]) -> Option<String> {
+    use std::ffi::{c_char, c_void, CStr};
 
-let path = CommandLine.arguments[1]
-guard let img = NSImage(contentsOfFile: path),
-      let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-    exit(2)
+    unsafe extern "C" {
+        fn tinybar_recognize_png(bytes: *const u8, length: usize) -> *mut c_char;
+        fn free(ptr: *mut c_void);
+    }
+
+    // SAFETY: the bridge copies the slice before dispatch and returns either
+    // null or an owned NUL-terminated strdup allocation, freed exactly once.
+    unsafe {
+        let ptr = tinybar_recognize_png(png.as_ptr(), png.len());
+        if ptr.is_null() {
+            return None;
+        }
+        let text = CStr::from_ptr(ptr).to_string_lossy().trim().to_owned();
+        free(ptr.cast());
+        Some(text)
+    }
 }
-let req = VNRecognizeTextRequest()
-req.recognitionLevel = .accurate
-req.usesLanguageCorrection = true
-req.recognitionLanguages = ["ru-RU", "en-US"]
-let handler = VNImageRequestHandler(cgImage: cg, options: [:])
-try handler.perform([req])
-let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-print(lines.joined(separator: "\n"))
-"#;
 
-    let script_path = image.with_extension("swift");
-    fs::write(&script_path, swift_script)?;
-    run_helper(
-        Command::new("/usr/bin/swift").arg(script_path).arg(image),
-        Duration::from_secs(30),
-    )
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Apple Vision"]
+fn vision_recognizes_caption_without_tesseract() {
+    let text = recognize_vision(include_bytes!("../tests/fixtures/caption.png"))
+        .expect("Apple Vision request failed");
+    assert!(text.to_lowercase().contains("hello") && text.contains("2027"));
 }
 
 #[cfg(test)]

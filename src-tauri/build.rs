@@ -1,4 +1,16 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/vision.m");
+        cc::Build::new()
+            .file("src/vision.m")
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("tinybar_vision");
+        println!("cargo:rustc-link-lib=objc");
+        println!("cargo:rustc-link-lib=framework=Vision");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    }
+
     // Preserve Tauri's Common Controls dependency. Older Windows versions ignore heapType.
     let windows = tauri_build::WindowsAttributes::new().app_manifest(r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"
