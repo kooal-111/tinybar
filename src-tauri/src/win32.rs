@@ -639,19 +639,17 @@ fn send_platform_chord(key: char) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn send_platform_chord(key: char) -> Result<(), String> {
-    let mut command;
-    let hint;
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+    let (mut command, hint) = if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
     {
-        command = std::process::Command::new("wtype");
+        let mut command = std::process::Command::new("wtype");
         command.args(["-M", "ctrl", "-k", &key.to_string(), "-m", "ctrl"]);
-        hint = "Для Wayland установите wtype. Если композитор не поддерживает виртуальную клавиатуру, используйте ручное копирование и вставку.";
+        (command, "Для Wayland установите wtype. Если композитор не поддерживает виртуальную клавиатуру, используйте ручное копирование и вставку.")
     } else {
-        command = std::process::Command::new("xdotool");
+        let mut command = std::process::Command::new("xdotool");
         command.args(["key", "--clearmodifiers", &format!("ctrl+{key}")]);
-        hint = "Для X11 установите xdotool и проверьте доступ к дисплею.";
-    }
+        (command, "Для X11 установите xdotool и проверьте доступ к дисплею.")
+    };
     run_helper(&mut command, Duration::from_secs(3))
         .map(|_| ())
         .map_err(|err| format!("Не удалось отправить Ctrl+{key}. {hint} ({err})"))

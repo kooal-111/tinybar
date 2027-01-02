@@ -320,12 +320,13 @@ fn push_history(
 
 fn set_window_visible(win: &tauri::WebviewWindow, visible: bool) {
     let result = if visible { win.show() } else { win.hide() };
+    #[cfg(windows)]
+    if result.is_ok() {
+        crate::memory::sync_webview_memory(win);
+    }
     if let Err(err) = result {
         tracing::warn!(label = win.label(), %err, "Window visibility update failed");
-        return;
     }
-    #[cfg(windows)]
-    crate::memory::sync_webview_memory(win);
 }
 
 pub fn show_main_window(app: &AppHandle) {
