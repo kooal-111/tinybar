@@ -1,3 +1,4 @@
+import { t } from '../lib/i18n';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckIcon, CloseIcon } from '../components/ui/Icons';
 import LiveTranscriptText from '../components/ui/LiveTranscriptText';
@@ -9,26 +10,27 @@ import {
   getSettings,
   hideCapsule,
   isTauri,
+  bindOverlayEvents,
   listenEvent,
-  pasteResult,
   setDictationTranslate,
   stopDictation,
   synthesizeMockVoiceFrame,
 } from '../lib/tauri';
-import type { DictationMode } from '../types';
+import type { AppSettings, DictationMode } from '../types';
 import { formatDurationClock } from '../types';
 
 export default function CapsuleWindow() {
   const inTauri = isTauri();
   const [recording, setRecording] = useState<boolean>(!inTauri);
   const [dictationMode, setDictationMode] = useState<DictationMode>('toggle');
+  const [pastePolicy, setPastePolicy] = useState<AppSettings['quick_paste_policy']>('allow');
   const [translateToEn, setTranslateToEn] = useState<boolean>(true);
   const [committed, setCommitted] = useState<string>(
-    inTauri ? '' : 'Собери релизный билд и проверь потребление памяти'
+    inTauri ? '' : 'Проверь расход памяти'
   );
   const [partial, setPartial] = useState<string>(inTauri ? '' : 'в простое…');
   const [translated, setTranslated] = useState<string | null>(
-    inTauri ? null : 'Build the release binary and check idle RAM usage'
+    inTauri ? null : 'Check memory usage while idle'
   );
   const [elapsedMs, setElapsedMs] = useState<number>(inTauri ? 0 : 7200);
   const [audioLevel, setAudioLevel] = useState<number>(inTauri ? 0 : 0.64);
@@ -40,7 +42,6 @@ export default function CapsuleWindow() {
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const capsuleRef = useRef<HTMLDivElement | null>(null);
   const startedAtRef = useRef<number>(Date.now() - elapsedMs);
   const submittingRef = useRef<boolean>(false);
   const wasRecordingRef = useRef<boolean>(!inTauri);
@@ -48,21 +49,23 @@ export default function CapsuleWindow() {
 
   useEffect(() => {
     let active = true;
-    const unlisteners: Array<() => void> = [];
 
     getSettings()
       .then((s) => {
-        if (active) soundCuesRef.current = s.sound_cues ?? true;
+        if (!active) return;
+        soundCuesRef.current = s.sound_cues ?? true;
+        setPastePolicy(s.quick_paste_policy);
       })
       .catch(() => {});
 
-    const bind = async () => {
-      const u0 = await listenEvent('settings:changed', (next) => {
-        if (active) soundCuesRef.current = next.sound_cues ?? true;
-      });
-
-      const u1 = await listenEvent('dictation:state', (ev) => {
+    const unbind = bindOverlayEvents(
+      listenEvent('settings:changed', (next) => {
         if (!active) return;
+        soundCuesRef.current = next.sound_cues ?? true;
+        setPastePolicy(next.quick_paste_policy);
+      }),
+      listenEvent('dictation:state', (ev) => {
+        if (!active || ev.mode !== 'quick') return;
         const prevRec = wasRecordingRef.current;
         wasRecordingRef.current = ev.recording;
         setRecording(ev.recording);
@@ -71,28 +74,24 @@ export default function CapsuleWindow() {
         }
         setTranslateToEn(ev.translate_to_en);
         setElapsedMs(ev.elapsed_ms);
-        if (ev.target_window_title) setTargetWindow(ev.target_window_title);
-
-        if (ev.recording) {
+        if (ev.recording && !prevRec) {
+          setTargetWindow(ev.target_window_title ?? '');
           submittingRef.current = false;
           setCommitted('');
           setPartial('');
           setTranslated(null);
           setErrorMsg(null);
           startedAtRef.current = Date.now() - ev.elapsed_ms;
-          if (!prevRec && ev.mode === 'quick') {
-            playEarcon('start', soundCuesRef.current);
-          }
-        } else {
+          playEarcon('start', soundCuesRef.current);
+        } else if (!ev.recording) {
           setAudioLevel(0);
           setAudioBands(null);
         }
-      });
-
-      const u2 = await listenEvent('dictation:transcript', (ev) => {
-        if (!active) return;
-        setCommitted(ev.committed);
-        if (ev.partial || ev.translated === null) {
+      }),
+      listenEvent('dictation:transcript', (ev) => {
+        if (!active || ev.mode === 'studio') return;
+        if (!wasRecordingRef.current || ev.partial || ev.translated === null) {
+          setCommitted(ev.committed);
           setPartial(ev.partial);
         }
         if (ev.translated !== null) {
@@ -100,37 +99,26 @@ export default function CapsuleWindow() {
         } else if (!ev.committed && !ev.partial) {
           setTranslated(null);
         }
-      });
-
-      const u3 = await listenEvent('audio:level', (ev) => {
-        if (!active) return;
+      }),
+      listenEvent('audio:level', (ev) => {
+        if (!active || !wasRecordingRef.current) return;
         if (ev.source && ev.source !== 'mic') return;
         setAudioLevel(Math.max(0, Math.min(1, ev.level)));
         if (ev.bands && ev.bands.length > 0) {
           setAudioBands(ev.bands);
         }
-      });
-
-      const u4 = await listenEvent('dictation:error', (ev) => {
+      }),
+      listenEvent('dictation:error', (ev) => {
         if (!active) return;
         wasRecordingRef.current = false;
         setRecording(false);
         setErrorMsg(ev.message);
-      });
-
-      const list = [u0, u1, u2, u3, u4];
-      if (!active) {
-        for (const fn of list) fn();
-      } else {
-        unlisteners.push(...list);
-      }
-    };
-
-    void bind();
+      }),
+    );
 
     return () => {
       active = false;
-      for (const fn of unlisteners) fn();
+      unbind();
     };
   }, []);
 
@@ -151,30 +139,18 @@ export default function CapsuleWindow() {
   }, [recording, inTauri]);
 
   const handleInsert = useCallback(async () => {
-    if (submittingRef.current) return;
+    if (submittingRef.current || !recording) return;
     submittingRef.current = true;
     playEarcon('stop', soundCuesRef.current);
     try {
-      let textToPaste = '';
-      if (recording) {
-        const res = await stopDictation();
-        textToPaste = (
-          translateToEn && res.translated_text ? res.translated_text : res.text
-        ).trim();
-      } else {
-        const raw = [committed, partial].filter(Boolean).join(' ').trim();
-        textToPaste = (translateToEn && translated ? translated : raw).trim();
-      }
-      if (textToPaste) {
-        await pasteResult(textToPaste);
-      }
-      await hideCapsule();
+      await stopDictation();
+      if (!inTauri) await hideCapsule();
     } catch (err) {
-      setErrorMsg(extractErrorMessage(err, 'Не удалось вставить текст'));
+      setErrorMsg(extractErrorMessage(err, t('Не удалось завершить диктовку')));
     } finally {
       submittingRef.current = false;
     }
-  }, [recording, translateToEn, committed, partial, translated]);
+  }, [recording, inTauri]);
 
   const handleCancel = useCallback(async () => {
     playEarcon('cancel', soundCuesRef.current);
@@ -212,19 +188,19 @@ export default function CapsuleWindow() {
     }
   };
 
+  const action = pastePolicy === 'never' ? t('В историю') : pastePolicy === 'ask' ? t('Просмотр') : t('Вставить');
   const hasLiveTranslation = Boolean(translateToEn && translated && translated.trim());
   const spokenSummary = [committed, partial].filter(Boolean).join(' ').trim();
   const placeholderText = targetWindow
-    ? `Слушаю для ${targetWindow}…`
-    : 'Слушаю… говорите естественно';
+    ? t('Слушаю для {target}…', { target: targetWindow })
+    : t('Слушаю… говорите естественно');
 
   return (
     <div className="capsule-shell">
       <div
-        ref={capsuleRef}
         className={`capsule${recording ? ' is-recording' : ''}`}
         role="region"
-        aria-label="Капсула голосовой диктовки"
+        aria-label={t('Капсула голосовой диктовки')}
         data-tauri-drag-region
       >
         <span
@@ -240,7 +216,6 @@ export default function CapsuleWindow() {
             bands={audioBands}
             variant="capsule"
             palette="voice"
-            auraTargetRef={capsuleRef}
           />
         </div>
 
@@ -284,7 +259,7 @@ export default function CapsuleWindow() {
           className={`chip${translateToEn ? ' active' : ''}`}
           style={{ padding: '3px 8px', minHeight: 26, fontSize: '11px' }}
           aria-pressed={translateToEn}
-          title="Живой перевод речи на английский (RU → EN)"
+          title={t('Живой перевод речи на английский (RU → EN)')}
           onClick={handleToggleRuEn}
         >
           RU→EN
@@ -293,20 +268,21 @@ export default function CapsuleWindow() {
         <button
           type="button"
           className="btn btn-xs btn-primary"
-          aria-label="Остановить и вставить промпт (Enter)"
-          title="Enter — остановить и вставить в активное окно"
+          aria-label={t('Завершить диктовку — {action}', { action })}
+          title={action}
+          disabled={!recording}
           onClick={() => void handleInsert()}
         >
           <CheckIcon size={12.5} />
-          <span>Вставить</span>
+          <span>{action}</span>
         </button>
 
         <button
           type="button"
           className="sub-icon-btn close"
           style={{ width: 26, height: 26 }}
-          aria-label="Отменить диктовку (Esc)"
-          title="Esc — отменить диктовку"
+          aria-label={t('Отменить диктовку (Esc)')}
+          title={t('Esc — отменить диктовку')}
           onClick={() => void handleCancel()}
         >
           <CloseIcon size={12.5} />
@@ -322,16 +298,16 @@ export default function CapsuleWindow() {
             </>
           )}
           {dictationMode === 'hold' ? (
-            <span>Отпустите хоткей — вставить</span>
+            <span>{t('Отпустите хоткей — {action}', { action: action.toLowerCase() })}</span>
           ) : (
             <>
               <span className="kbd">Enter</span>
-              <span>вставить</span>
+              <span>{action.toLowerCase()}</span>
             </>
           )}
           <span>•</span>
           <span className="kbd">Esc</span>
-          <span>отмена</span>
+          <span>{t('отмена')}</span>
         </span>
       </div>
     </div>

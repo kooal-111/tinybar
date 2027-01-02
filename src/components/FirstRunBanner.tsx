@@ -1,3 +1,4 @@
+import { t } from '../lib/i18n';
 import type { DownloadProgressEvent } from '../types';
 import { formatSizeMb } from '../types';
 
@@ -22,33 +23,33 @@ export default function FirstRunBanner({
   const downloadedMb = progress ? progress.downloaded_bytes / (1024 * 1024) : 0;
   const totalMb = progress ? progress.total_bytes / (1024 * 1024) : 0;
 
-  let stageLabel = 'Подготовка загрузки…';
+  let stageLabel = t('Подготовка загрузки…');
   if (progress?.stage === 'downloading') {
-    stageLabel = `Скачивание ${progress.pack_id || 'пакета'}…`;
+    stageLabel = t('Скачивание {pack}…', { pack: progress.pack_id || t('пакета') });
   } else if (progress?.stage === 'unpacking') {
-    stageLabel = `Распаковка ${progress.pack_id || 'пакета'}…`;
+    stageLabel = t('Распаковка {pack}…', { pack: progress.pack_id || t('пакета') });
   } else if (progress?.stage === 'ready') {
-    stageLabel = 'Стартовый набор готов';
+    stageLabel = t('Стартовый набор готов');
   }
 
   return (
-    <section className="first-run-banner" role="region" aria-label="Первоначальная загрузка моделей">
+    <section className="first-run-banner" role="region" aria-label={t('Первоначальная загрузка моделей')}>
       <div className="first-run-top">
         <div className="first-run-info">
-          <div className="first-run-title">Нужен стартовый набор локальных моделей (~95 МБ)</div>
+          <div className="first-run-title">{t('Нужен стартовый набор локальных моделей (~95 МБ)')}</div>
           <div className="first-run-desc">
-            Включает tinyasr (en-ru-uk), Silero VAD, tinylid, tinypar и tinytranslate (core + RU + EN). Всё работает оффлайн.
+            {t('Включает tinyasr (en-ru-uk), Silero VAD, tinylid, tinypar и tinytranslate (core + RU + EN). Всё работает оффлайн.')}
           </div>
         </div>
 
         <div className="footer-actions">
           {isDownloading ? (
             <button type="button" className="btn btn-sm" onClick={onCancel}>
-              Отмена
+              {t('Отмена')}
             </button>
           ) : (
             <button type="button" className="btn btn-primary btn-sm" onClick={onStartDownload}>
-              {isError ? 'Повторить загрузку' : 'Скачать стартовый набор (~95 МБ)'}
+              {isError ? t('Повторить загрузку') : t('Скачать стартовый набор (~95 МБ)')}
             </button>
           )}
         </div>
@@ -64,7 +65,7 @@ export default function FirstRunBanner({
                 : `${pct}%`}
             </span>
           </div>
-          <div className="progress-track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+          <div className="progress-track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label={stageLabel}>
             <div className="progress-fill" style={{ width: `${pct}%` }} />
           </div>
         </div>
@@ -72,7 +73,7 @@ export default function FirstRunBanner({
 
       {isError && (
         <div className="setting-err" role="alert">
-          Ошибка загрузки: {progress?.error || 'проверьте соединение и попробуйте снова'}
+          {t('Ошибка загрузки:')} {progress?.error || t('проверьте соединение и попробуйте снова')}
         </div>
       )}
     </section>

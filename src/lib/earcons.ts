@@ -1,10 +1,11 @@
 /**
- * Zero-asset Web Audio API tactile acoustic cues ("earcons") inspired by
- * flagship desktop voice tools (Wispr Flow / Superwhisper).
+ * TinyBar cues use native Windows playback when available. Keep the Web Audio
+ * fallback in sync with the timing and gain in src-tauri/src/earcons.rs.
  *
  * Uses soft sine + gentle triangle harmonics with click-free exponential
  * envelopes at subtle headphone-friendly gain (<= 0.065).
  */
+import { isTauri } from './tauri';
 
 export type EarconKind = 'start' | 'stop' | 'cancel' | 'test';
 
@@ -66,6 +67,19 @@ function scheduleNote(
 
 export function playEarcon(kind: EarconKind, enabled = true): void {
   if (!enabled) return;
+  if (isTauri() && /Windows/i.test(navigator.userAgent)) {
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke<boolean>('play_earcon', { kind }))
+      .catch(() => false)
+      .then((played) => {
+        if (!played) playWebEarcon(kind);
+      });
+    return;
+  }
+  playWebEarcon(kind);
+}
+
+function playWebEarcon(kind: EarconKind): void {
   try {
     const ctx = getAudioContext();
     if (!ctx) return;

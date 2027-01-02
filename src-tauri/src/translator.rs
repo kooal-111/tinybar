@@ -92,7 +92,7 @@ pub fn detect_text_language(text: &str, fallback_src: &str, current_tgt: &str) -
 
         match u {
             0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => hangul += 1,
-            0x3040..=0x309F | 0x30A0..=0x30FF => kana += 1,
+            0x3040..=0x30FF => kana += 1,
             0x4E00..=0x9FFF | 0x3400..=0x4DBF => cjk += 1,
             0x0590..=0x05FF => hebrew += 1,
             0x0600..=0x06FF | 0x0750..=0x077F => {
@@ -299,6 +299,57 @@ pub fn detect_text_language(text: &str, fallback_src: &str, current_tgt: &str) -
     "en".to_string()
 }
 
+/// Ignore markup for language detection only. The translator receives the original input.
+pub fn detect_input_language(
+    text: &str,
+    fallback_src: &str,
+    current_tgt: &str,
+    is_html: bool,
+) -> String {
+    if !is_html || !text.contains('<') {
+        return detect_text_language(text, fallback_src, current_tgt);
+    }
+
+    let mut visible = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('<') {
+        visible.push_str(before);
+        if let Some(comment) = after.strip_prefix("!--") {
+            rest = comment.split_once("-->").map_or("", |(_, tail)| tail);
+            continue;
+        }
+        let name = after.strip_prefix('/').unwrap_or(after);
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            visible.push('<');
+            rest = after;
+            continue;
+        }
+        // A quoted title or URL can itself contain a '>' character.
+        let mut quote = None;
+        let end = after.find(|c| match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                false
+            }
+            None if matches!(c, '"' | '\'') => {
+                quote = Some(c);
+                false
+            }
+            None => c == '>',
+        });
+        let Some(end) = end else {
+            rest = after;
+            break;
+        };
+        visible.push(' ');
+        rest = &after[end + 1..];
+    }
+    visible.push_str(rest);
+    detect_text_language(&visible, fallback_src, current_tgt)
+}
+
 /// Builds the `tinytranslate` control bitmask (`dec_ctrl_emb`) combining tone,
 /// speaker/addressee gender, plural you, and regional/script locale variant bits.
 pub fn build_ctrl_mask(
@@ -343,7 +394,32 @@ pub fn translate_stream_blocking(
     params: &TranslateParams,
     on_chunk: impl Fn(&str),
 ) -> String {
-    if text.is_empty() {
+    translate_until(tr, text, params, on_chunk, || false)
+}
+
+pub fn translate_stream_cancellable(
+    tr: &tinytranslate::Translator,
+    text: &str,
+    params: &TranslateParams,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    let cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
+    let result = translate_until(tr, text, params, |_| {}, cancelled);
+    if cancelled() {
+        Err("Расшифровка файла отменена.".to_string())
+    } else {
+        Ok(result)
+    }
+}
+
+fn translate_until(
+    tr: &tinytranslate::Translator,
+    text: &str,
+    params: &TranslateParams,
+    on_chunk: impl Fn(&str),
+    cancelled: impl Fn() -> bool,
+) -> String {
+    if text.is_empty() || cancelled() {
         return String::new();
     }
 
@@ -363,7 +439,8 @@ pub fn translate_stream_blocking(
 
     let mut session = tr.start_stream(text, opt);
     let mut last = String::new();
-    while let Some(step) = session.next_step() {
+    while !cancelled() {
+        let Some(step) = session.next_step() else { break };
         on_chunk(&step);
         last = step;
     }
@@ -373,6 +450,18 @@ pub fn translate_stream_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_language_uses_visible_text_only() {
+        let markup = r#"<a title="a > b" href="https://example.com/translation">Привет</a>"#;
+        assert_eq!(detect_input_language(markup, "ru", "en", true), "ru");
+        assert_eq!(detect_input_language(markup, "ru", "en", false), "en");
+        assert_eq!(detect_input_language("<strong>Привет</strong>", "ru", "en", true), "ru");
+        assert_eq!(detect_input_language("<i>短文</i>", "en", "en", true), "zh");
+        assert_eq!(detect_input_language("2 < 3 Привет", "en", "en", true), "ru");
+        assert_eq!(detect_input_language("<!-- this is English -->Привіт", "ru", "en", true), "uk");
+        assert_eq!(detect_input_language("Привіт<!-- this is English", "ru", "en", true), "uk");
+    }
 
     #[test]
     fn base_lang_code_normalizes_locales() {

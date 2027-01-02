@@ -2,9 +2,12 @@ use crate::storage::HotkeyConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tauri::AppHandle;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri::{AppHandle, Manager};
+use tauri_plugin_global_shortcut::{GlobalShortcut, Shortcut, ShortcutState};
 use tracing::{info, warn};
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod wayland;
 
 pub const ACTION_QUICK_DICTATE: &str = "quick_dictate";
 pub const ACTION_QUICK_DICTATE_EN: &str = "quick_dictate_en";
@@ -13,12 +16,29 @@ pub const ACTION_OPEN_STUDIO: &str = "open_studio";
 pub const ACTION_OCR_CAPTURE: &str = "ocr_capture";
 pub const ACTION_LIVE_SUBTITLES: &str = "live_subtitles";
 
+// Prevent a new push-to-talk session from starting between checking for an
+// active hold and replacing its registration. Never wait for this on the UI.
+pub(crate) static BINDINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum HotkeyConflict {
+    Pending,
+    Unavailable,
+    Empty,
+    Reserved,
+    Invalid(String),
+    Duplicate,
+    Registration(String),
+}
+
 /// Registration status reported for each configured global shortcut.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HotkeyStatus {
     pub action: String,
     pub shortcut: String,
     pub registered: bool,
+    pub conflict: Option<HotkeyConflict>,
     pub conflict_reason: Option<String>,
 }
 
@@ -28,6 +48,12 @@ pub struct HotkeyManager {
     registered: Vec<(String, String)>, // (action, normalized_shortcut)
     action_by_shortcut: HashMap<String, String>,
     ephemeral_registered: Vec<String>,
+    // Dropping the owner silences outstanding callbacks even if OS cleanup fails.
+    permanent_owner: Arc<()>,
+    modal_owner: Arc<()>,
+    pending_release: Vec<Shortcut>,
+    #[cfg(any(target_os = "linux", test))]
+    portal: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl HotkeyManager {
@@ -48,13 +74,21 @@ impl HotkeyManager {
 
     /// Unregisters only scoped ephemeral modal shortcuts (`Escape` / `Enter`), leaving permanent hotkeys intact.
     pub fn clear_ephemeral_modal_keys(&mut self, app: &AppHandle) {
-        if self.ephemeral_registered.is_empty() {
+        if self.ephemeral_registered.is_empty() && self.pending_release.is_empty() {
             return;
         }
-        let gs = app.global_shortcut();
+        self.modal_owner = Arc::new(());
+        let Some(gs) = app.try_state::<GlobalShortcut<tauri::Wry>>() else {
+            return;
+        };
+        self.pending_release
+            .retain(|sc| gs.unregister(*sc).is_err());
         for sc_str in self.ephemeral_registered.drain(..) {
             if let Ok(parsed) = sc_str.parse::<Shortcut>() {
-                let _ = gs.unregister(parsed);
+                if let Err(err) = gs.unregister(parsed) {
+                    warn!(shortcut = %sc_str, %err, "Failed to release modal shortcut");
+                    self.pending_release.push(parsed);
+                }
             }
         }
     }
@@ -76,7 +110,9 @@ impl HotkeyManager {
             return;
         }
 
-        let gs = app.global_shortcut();
+        let Some(gs) = app.try_state::<GlobalShortcut<tauri::Wry>>() else {
+            return;
+        };
         let cb = Arc::new(on_key);
 
         let candidates: [(bool, &'static str); 2] =
@@ -94,9 +130,19 @@ impl HotkeyManager {
                 continue;
             };
             let cb_key = Arc::clone(&cb);
+            let owner = Arc::downgrade(&self.modal_owner);
             if let Err(err) = gs.on_shortcut(parsed, move |app_handle, _sc, event| {
                 if event.state() == ShortcutState::Pressed {
-                    cb_key(app_handle, key_name);
+                    // The plugin calls handlers while holding its shortcut registry.
+                    // Dismissing an overlay may need to unregister this very key.
+                    let handle = app_handle.clone();
+                    let callback = Arc::clone(&cb_key);
+                    let owner = owner.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if owner.upgrade().is_some() {
+                            callback(&handle, key_name);
+                        }
+                    });
                 }
             }) {
                 warn!(
@@ -112,10 +158,20 @@ impl HotkeyManager {
     /// Unregisters all shortcuts previously registered by this manager (including ephemeral modal keys).
     pub fn unregister_all(&mut self, app: &AppHandle) {
         self.clear_ephemeral_modal_keys(app);
-        let gs = app.global_shortcut();
+        self.permanent_owner = Arc::new(());
+        #[cfg(any(target_os = "linux", test))]
+        self.portal.take();
+        let Some(gs) = app.try_state::<GlobalShortcut<tauri::Wry>>() else {
+            self.registered.clear();
+            self.action_by_shortcut.clear();
+            return;
+        };
         for (_action, sc_str) in self.registered.drain(..) {
             if let Ok(parsed) = sc_str.parse::<Shortcut>() {
-                let _ = gs.unregister(parsed);
+                if let Err(err) = gs.unregister(parsed) {
+                    warn!(shortcut = %sc_str, %err, "Failed to release shortcut");
+                    self.pending_release.push(parsed);
+                }
             }
         }
         self.action_by_shortcut.clear();
@@ -127,17 +183,42 @@ impl HotkeyManager {
         &mut self,
         app: &AppHandle,
         cfg: &HotkeyConfig,
-        on_action: F,
+        mut on_action: F,
     ) -> Vec<HotkeyStatus>
     where
-        F: Fn(&AppHandle, String, bool) + Send + Sync + 'static,
+        F: FnMut(&AppHandle, String, bool) + Send + 'static,
     {
         self.unregister_all(app);
 
-        let gs = app.global_shortcut();
-        let callback = Arc::new(on_action);
+        let gs = app.try_state::<GlobalShortcut<tauri::Wry>>();
+        #[cfg(any(target_os = "linux", test))]
+        let portal = wayland::enabled();
+        #[cfg(not(any(target_os = "linux", test)))]
+        let portal = false;
+        if gs.is_none() && !portal {
+            return action_bindings(cfg).into_iter().map(|(action, shortcut)| HotkeyStatus {
+                action: action.to_string(),
+                shortcut,
+                registered: false,
+                conflict: Some(HotkeyConflict::Unavailable),
+                conflict_reason: Some("Глобальные клавиши недоступны в этом сеансе. Используйте окно TinyBar или меню трея.".into()),
+            }).collect();
+        }
+        // X11 dispatches shortcuts from the same thread that services grab/ungrab.
+        // Never block it on a WebView call. A single FIFO preserves rapid key-up.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(AppHandle, String, bool)>();
+        let owner = Arc::downgrade(&self.permanent_owner);
+        tauri::async_runtime::spawn(async move {
+            while let Some((handle, action, pressed)) = rx.recv().await {
+                let _bindings = BINDINGS.lock().await;
+                if owner.upgrade().is_none() {
+                    break;
+                }
+                on_action(&handle, action, pressed);
+            }
+        });
         let bindings = action_bindings(cfg);
-        let mut seen_shortcuts: HashSet<String> = HashSet::new();
+        let mut seen_shortcuts = HashSet::new();
         let mut statuses = Vec::with_capacity(bindings.len());
 
         for (action, raw_shortcut) in bindings {
@@ -147,18 +228,20 @@ impl HotkeyManager {
                     action: action.to_string(),
                     shortcut: raw_shortcut,
                     registered: false,
+                    conflict: Some(HotkeyConflict::Empty),
                     conflict_reason: Some("Сочетание клавиш не задано.".to_string()),
                 });
                 continue;
             }
 
-            if !seen_shortcuts.insert(normalized.clone()) {
+            if matches!(normalized.as_str(), "Escape" | "Enter") {
                 statuses.push(HotkeyStatus {
                     action: action.to_string(),
                     shortcut: normalized,
                     registered: false,
+                    conflict: Some(HotkeyConflict::Reserved),
                     conflict_reason: Some(
-                        "Дублирует другое сочетание клавиш в настройках TinyBar.".to_string(),
+                        "Эта клавиша зарезервирована для диктовки и OCR.".to_string(),
                     ),
                 });
                 continue;
@@ -172,27 +255,52 @@ impl HotkeyManager {
                         action: action.to_string(),
                         shortcut: normalized,
                         registered: false,
+                        conflict: Some(HotkeyConflict::Invalid(err.to_string())),
                         conflict_reason: Some(format!("Некорректный формат сочетания: {err}")),
                     });
                     continue;
                 }
             };
 
-            let cb = Arc::clone(&callback);
+            if !seen_shortcuts.insert(parsed.id()) {
+                statuses.push(HotkeyStatus {
+                    action: action.to_string(),
+                    shortcut: normalized,
+                    registered: false,
+                    conflict: Some(HotkeyConflict::Duplicate),
+                    conflict_reason: Some(
+                        "Дублирует другое сочетание клавиш в настройках TinyBar.".to_string(),
+                    ),
+                });
+                continue;
+            }
+            let Some(gs) = &gs else {
+                statuses.push(HotkeyStatus {
+                    action: action.to_owned(),
+                    shortcut: normalized,
+                    registered: false,
+                    conflict: Some(HotkeyConflict::Pending),
+                    conflict_reason: None,
+                });
+                continue;
+            };
+            let events = tx.clone();
             let action_owned = action.to_string();
             match gs.on_shortcut(parsed, move |app_handle, _sc, event| {
                 let is_pressed = event.state() == ShortcutState::Pressed;
-                cb(app_handle, action_owned.clone(), is_pressed);
+                let _ = events.send((app_handle.clone(), action_owned.clone(), is_pressed));
             }) {
                 Ok(()) => {
                     info!(action, shortcut = %normalized, "Глобальное сочетание зарегистрировано");
-                    self.registered.push((action.to_string(), normalized.clone()));
+                    self.registered
+                        .push((action.to_string(), normalized.clone()));
                     self.action_by_shortcut
                         .insert(normalized.clone(), action.to_string());
                     statuses.push(HotkeyStatus {
                         action: action.to_string(),
                         shortcut: normalized,
                         registered: true,
+                        conflict: None,
                         conflict_reason: None,
                     });
                 }
@@ -203,12 +311,22 @@ impl HotkeyManager {
                         action: action.to_string(),
                         shortcut: normalized,
                         registered: false,
+                        conflict: Some(HotkeyConflict::Registration(err.to_string())),
                         conflict_reason: Some(reason),
                     });
                 }
             }
         }
 
+        #[cfg(any(target_os = "linux", test))]
+        if portal && statuses.iter().any(|s| matches!(s.conflict, Some(HotkeyConflict::Pending))) {
+            self.portal = Some(wayland::start(
+                app.clone(),
+                statuses.clone(),
+                Arc::downgrade(&self.permanent_owner),
+                tx,
+            ));
+        }
         statuses
     }
 }
@@ -238,15 +356,41 @@ pub fn normalize_shortcut(raw: &str) -> String {
     let mut has_super = false;
     let mut key: Option<String> = None;
 
-    for part in trimmed.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+    for part in trimmed.split('+').map(str::trim) {
+        // Keep malformed bindings invalid; dropping tokens can bind a different key.
+        if part.is_empty() || key.is_some() {
+            return trimmed.to_owned();
+        }
         match part.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => has_ctrl = true,
+            "cmdorctrl" | "commandorcontrol" | "commandorctrl" | "cmdorcontrol" | "ctrlorcmd"
+            | "controlorcommand" | "ctrlorcommand" | "controlorcmd" => {
+                if cfg!(target_os = "macos") {
+                    has_super = true;
+                } else {
+                    has_ctrl = true;
+                }
+            }
             "alt" | "option" => has_alt = true,
             "shift" => has_shift = true,
             "super" | "win" | "windows" | "meta" | "cmd" | "command" => has_super = true,
             "space" => key = Some("Space".to_string()),
             "esc" | "escape" => key = Some("Escape".to_string()),
             "enter" | "return" => key = Some("Enter".to_string()),
+            other
+                if other.starts_with("key")
+                    && other.len() == 4
+                    && other.as_bytes()[3].is_ascii_alphabetic() =>
+            {
+                key = Some(other[3..].to_ascii_uppercase());
+            }
+            other
+                if other.starts_with("digit")
+                    && other.len() == 6
+                    && other.as_bytes()[5].is_ascii_digit() =>
+            {
+                key = Some(other[5..].to_owned());
+            }
             other => {
                 if other.len() == 1 {
                     key = Some(other.to_ascii_uppercase());
@@ -316,6 +460,55 @@ mod tests {
         assert_eq!(normalize_shortcut("esc"), "Escape");
         assert_eq!(normalize_shortcut("RETURN"), "Enter");
         assert_eq!(normalize_shortcut("   "), "");
+    }
+
+    #[test]
+    fn physical_and_platform_aliases_resolve_to_the_same_binding() {
+        let platform = if cfg!(target_os = "macos") {
+            "Super+T"
+        } else {
+            "Ctrl+T"
+        };
+        for (alias, canonical) in [
+            ("Ctrl+KeyA", "Ctrl+A"),
+            ("Option+Digit1", "Alt+1"),
+            ("Command+Option+KeyD", "Alt+Super+D"),
+            ("CmdOrCtrl+KeyT", platform),
+            ("CtrlOrCmd+T", platform),
+        ] {
+            let normalized = normalize_shortcut(alias);
+            assert_eq!(normalized, canonical);
+            assert_eq!(
+                normalized.parse::<Shortcut>().unwrap().id(),
+                canonical.parse::<Shortcut>().unwrap().id()
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_shortcuts_cannot_silently_bind_a_different_key() {
+        for raw in ["Ctrl+A+B", "Ctrl++A", "Ctrl+Shift", "Alt+", "Ctrl+T+Shift"] {
+            assert!(
+                normalize_shortcut(raw).parse::<Shortcut>().is_err(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_do_not_collide_with_each_other_or_modal_keys() {
+        let mut ids = HashSet::new();
+        for (_, shortcut) in action_bindings(&HotkeyConfig::default()) {
+            assert!(ids.insert(
+                normalize_shortcut(&shortcut)
+                    .parse::<Shortcut>()
+                    .unwrap()
+                    .id()
+            ));
+        }
+        for key in ["Escape", "Enter"] {
+            assert!(ids.insert(key.parse::<Shortcut>().unwrap().id()));
+        }
     }
 
     #[test]

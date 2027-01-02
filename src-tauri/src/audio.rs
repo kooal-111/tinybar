@@ -1,5 +1,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use tracing::{error, info, warn};
@@ -52,14 +54,14 @@ pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
         }
     }
 
-    devices.sort_by(|a, b| b.is_default.cmp(&a.is_default));
+    devices.sort_by_key(|d| !d.is_default);
     devices
 }
 
 /// Lists available desktop/system-audio loopback devices across platforms:
 /// - Windows: WASAPI render output endpoints (`cpal` 0.15 automatically sets `AUDCLNT_STREAMFLAGS_LOOPBACK`
 ///   when opening an input stream on an `eRender` output device).
-/// - Linux: input sources matching `"monitor"` or `"loopback"` (falling back to all inputs if none match).
+/// - Linux: input sources matching `"monitor"` or `"loopback"` placed first.
 /// - macOS: input devices with virtual loopback drivers (`BlackHole`, `Loopback`, `Soundflower`) placed first.
 pub fn list_loopback_devices() -> Vec<AudioDeviceInfo> {
     #[cfg(windows)]
@@ -97,52 +99,51 @@ pub fn list_loopback_devices() -> Vec<AudioDeviceInfo> {
             }
         }
 
-        devices.sort_by(|a, b| b.is_default.cmp(&a.is_default));
+        devices.sort_by_key(|d| !d.is_default);
         devices
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     {
-        let all_inputs = list_input_devices();
-        let mut filtered: Vec<AudioDeviceInfo> = all_inputs
-            .iter()
-            .filter(|d| is_linux_loopback_name(&d.name))
-            .cloned()
-            .collect();
-
-        if filtered.is_empty() {
-            all_inputs
-        } else {
-            if !filtered.iter().any(|d| d.is_default) {
-                if let Some(first) = filtered.first_mut() {
-                    first.is_default = true;
-                }
-            }
-            filtered
-        }
+        prioritize_loopback(list_input_devices(), is_system_audio_input)
     }
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        let mut inputs = list_input_devices();
-        inputs.sort_by(|a, b| {
-            let va = is_macos_virtual_loopback_name(&a.name);
-            let vb = is_macos_virtual_loopback_name(&b.name);
-            vb.cmp(&va).then_with(|| b.is_default.cmp(&a.is_default))
-        });
-        inputs
+// Keep custom virtual sources available for manual selection, but never silently
+// substitute the default microphone when no system audio source is available.
+#[cfg(any(not(windows), test))]
+fn prioritize_loopback(
+    mut inputs: Vec<AudioDeviceInfo>,
+    is_loopback: impl Fn(&str) -> bool,
+) -> Vec<AudioDeviceInfo> {
+    inputs.sort_by_key(|d| (!is_loopback(&d.name), !d.is_default));
+    for (index, input) in inputs.iter_mut().enumerate() {
+        input.is_default = index == 0 && is_loopback(&input.name);
     }
+    inputs
+}
 
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    {
-        list_input_devices()
-    }
+#[cfg(target_os = "linux")]
+use self::is_linux_loopback_name as is_system_audio_input;
+#[cfg(target_os = "macos")]
+use self::is_macos_virtual_loopback_name as is_system_audio_input;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn is_system_audio_input(_: &str) -> bool {
+    false
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn is_linux_loopback_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("monitor") || lower.contains("loopback")
+    let lower = name.trim().to_ascii_lowercase();
+    // A webcam or USB display can expose "Monitor Microphone". Only
+    // auto-select a recognizable monitor source. Custom sources remain
+    // available in the manual selector.
+    lower.ends_with(".monitor")
+        || lower == "monitor"
+        || lower.starts_with("monitor of ")
+        || lower.split_ascii_whitespace().any(|word| word == "loopback")
+        || lower.starts_with("hw:loopback,")
+        || lower.starts_with("plughw:loopback,")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -301,6 +302,12 @@ impl SincResampler {
             buf: vec![0.0_f32; half],
             pos_num: (half as u64) * up,
         }
+    }
+
+    /// Flush the last input frames at EOF. Padding supplies the right half
+    /// of the sinc window without extending the duration of the recording.
+    pub fn finish(mut self) -> Vec<f32> {
+        self.process(&vec![0.0; self.half])
     }
 
     /// Resamples the next contiguous mono chunk with continuous filter state.
@@ -587,8 +594,7 @@ impl AudioCapture {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
-        let (ready_tx, ready_rx): (SyncSender<Result<(), String>>, Receiver<Result<(), String>>) =
-            mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
 
         let thread = thread::Builder::new()
@@ -608,20 +614,7 @@ impl AudioCapture {
             })
             .map_err(|err| format!("Не удалось запустить поток захвата аудио: {err}"))?;
 
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                stop_tx: Some(stop_tx),
-                thread: Some(thread),
-            }),
-            Ok(Err(err)) => {
-                let _ = thread.join();
-                Err(err)
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err("Поток захвата аудио завершился неожиданно.".to_string())
-            }
-        }
+        Self::await_start(ready_rx, stop_tx, thread, "микрофон").map(|(capture, ())| capture)
     }
 
     /// Starts capturing mono 16 kHz `f32` chunks from desktop system audio (WASAPI Loopback on Windows,
@@ -631,13 +624,19 @@ impl AudioCapture {
         tx: SyncSender<Vec<f32>>,
         on_level: impl Fn(f32) + Send + 'static,
     ) -> Result<(Self, String), String> {
-        Self::start_loopback_with_metrics(device_name, tx, move |m| on_level(m.level))
+        Self::start_loopback_with_metrics(
+            device_name,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            move |m| on_level(m.level),
+        )
     }
 
     /// Starts desktop system audio loopback capture with 16-band real-time vocal spectrum telemetry (~30 Hz).
     pub fn start_loopback_with_metrics(
         device_name: Option<&str>,
         tx: SyncSender<Vec<f32>>,
+        paused: Arc<AtomicBool>,
         on_metrics: impl Fn(VoiceFrameMetrics) + Send + 'static,
     ) -> Result<(Self, String), String> {
         let requested_device = device_name
@@ -645,10 +644,7 @@ impl AudioCapture {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
-        let (ready_tx, ready_rx): (
-            SyncSender<Result<String, String>>,
-            Receiver<Result<String, String>>,
-        ) = mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
 
         let thread = thread::Builder::new()
@@ -657,6 +653,7 @@ impl AudioCapture {
                 let res = run_loopback_thread(
                     requested_device.as_deref(),
                     tx,
+                    paused,
                     on_metrics,
                     &ready_tx,
                     stop_rx,
@@ -668,21 +665,32 @@ impl AudioCapture {
             })
             .map_err(|err| format!("Не удалось запустить поток захвата системного звука: {err}"))?;
 
-        match ready_rx.recv() {
-            Ok(Ok(resolved_name)) => Ok((
+        Self::await_start(ready_rx, stop_tx, thread, "системный звук")
+    }
+
+    fn await_start<T>(
+        ready: Receiver<Result<T, String>>,
+        stop: Sender<()>,
+        thread: JoinHandle<()>,
+        source: &str,
+    ) -> Result<(Self, T), String> {
+        match ready.recv_timeout(std::time::Duration::from_secs(15)) {
+            Ok(Ok(value)) => Ok((
                 Self {
-                    stop_tx: Some(stop_tx),
+                    stop_tx: Some(stop),
                     thread: Some(thread),
                 },
-                resolved_name,
+                value,
             )),
-            Ok(Err(err)) => {
-                let _ = thread.join();
-                Err(err)
+            Ok(Err(err)) => Err(err),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(format!("Захват аудио ({source}) неожиданно завершился. Проверьте устройство."))
             }
-            Err(_) => {
-                let _ = thread.join();
-                Err("Поток захвата системного звука завершился неожиданно.".to_string())
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // A driver or permission prompt can block CPAL. Signal shutdown now;
+                // joining here would negate the timeout.
+                let _ = stop.send(());
+                Err(format!("Устройство не отвечает ({source}). Проверьте подключение и разрешения на запись звука."))
             }
         }
     }
@@ -690,6 +698,10 @@ impl AudioCapture {
     /// Stops recording and synchronously joins the control thread so the mic is released.
     pub fn stop(mut self) {
         self.shutdown();
+    }
+
+    pub(crate) fn stop_sender(&self) -> Option<Sender<()>> {
+        self.stop_tx.clone()
     }
 
     fn shutdown(&mut self) {
@@ -722,10 +734,10 @@ fn run_capture_thread(
             .input_devices()
             .map_err(|e| format!("Не удалось получить список микрофонов: {e}"))?
             .find(|d| d.name().ok().as_deref() == Some(target))
-            .ok_or_else(|| format!("Микрофон «{target}» не найден."))?,
+            .ok_or_else(|| format!("Микрофон «{target}» не найден. Подключите его или выберите другой в настройках."))?,
         None => host
             .default_input_device()
-            .ok_or_else(|| "Микрофон по умолчанию не найден.".to_string())?,
+            .ok_or_else(|| "Микрофон по умолчанию не найден. Подключите устройство и разрешите запись звука в настройках системы.".to_string())?,
     };
 
     let dev_name = device.name().unwrap_or_else(|_| "unknown".to_string());
@@ -909,8 +921,13 @@ fn run_capture_thread(
             ));
         }
     }
-    .map_err(|e| format!("Не удалось создать аудиопоток: {e}"))?;
+    .map_err(|e| format!("Не удалось создать аудиопоток. Проверьте доступ к микрофону в настройках системы. {e}"))?;
 
+    // Device setup or a permission dialog can outlive await_start().
+    // Never start recording after the caller has abandoned the request.
+    if !matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        return Ok(());
+    }
     stream
         .play()
         .map_err(|e| format!("Не удалось запустить запись с микрофона: {e}"))?;
@@ -925,6 +942,7 @@ fn run_capture_thread(
 fn run_loopback_thread(
     device_name: Option<&str>,
     chunk_tx: SyncSender<Vec<f32>>,
+    paused: Arc<AtomicBool>,
     level_cb: impl Fn(VoiceFrameMetrics) + Send + 'static,
     ready_tx: &SyncSender<Result<String, String>>,
     stop_rx: Receiver<()>,
@@ -941,7 +959,7 @@ fn run_loopback_thread(
                 .ok_or_else(|| format!("Устройство вывода «{target}» не найдено."))?,
             None => host
                 .default_output_device()
-                .ok_or_else(|| "Устройство вывода звука по умолчанию не найдено.".to_string())?,
+                .ok_or_else(|| "Устройство вывода звука по умолчанию не найдено. Подключите динамики или наушники.".to_string())?,
         };
         let name = dev.name().unwrap_or_else(|_| "Динамики ПК".to_string());
         let cfg = dev
@@ -961,21 +979,20 @@ fn run_loopback_thread(
             None => {
                 let preferred = list_loopback_devices()
                     .into_iter()
-                    .next()
-                    .map(|d| d.name);
-                match preferred {
-                    Some(pref_name) => host
-                        .input_devices()
-                        .map_err(|e| format!("Не удалось получить список аудиоустройств: {e}"))?
-                        .find(|d| d.name().ok().as_deref() == Some(pref_name.as_str()))
-                        .or_else(|| host.default_input_device())
-                        .ok_or_else(|| {
-                            "Не найдено аудиоустройство для захвата системного звука.".to_string()
-                        })?,
-                    None => host.default_input_device().ok_or_else(|| {
-                        "Не найдено аудиоустройство для захвата системного звука.".to_string()
-                    })?,
-                }
+                    .find(|d| d.is_default)
+                    .ok_or_else(|| {
+                        #[cfg(target_os = "macos")]
+                        let hint = "Настройте BlackHole, Loopback или Soundflower и разрешите доступ к микрофону в настройках конфиденциальности macOS.";
+                        #[cfg(target_os = "linux")]
+                        let hint = "Настройте источник monitor или loopback для ALSA, PulseAudio или PipeWire.";
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                        let hint = "Выберите виртуальное устройство захвата звука.";
+                        format!("Не найден источник системного звука. {hint} Можно выбрать источник вручную.")
+                    })?;
+                host.input_devices()
+                    .map_err(|e| format!("Не удалось получить список аудиоустройств: {e}"))?
+                    .find(|d| d.name().ok().as_deref() == Some(preferred.name.as_str()))
+                    .ok_or_else(|| format!("Источник «{}» отключён. Выберите другой.", preferred.name))?
             }
         };
         let name = dev.name().unwrap_or_else(|_| "Loopback".to_string());
@@ -1018,6 +1035,7 @@ fn run_loopback_thread(
                 &config,
                 move |data: &[f32], _| {
                     handle_loopback_samples(
+                        &paused,
                         data,
                         channels,
                         |s| s,
@@ -1042,6 +1060,7 @@ fn run_loopback_thread(
                 &config,
                 move |data: &[i16], _| {
                     handle_loopback_samples(
+                        &paused,
                         data,
                         channels,
                         |s| s as f32 / (i16::MAX as f32 + 1.0),
@@ -1066,6 +1085,7 @@ fn run_loopback_thread(
                 &config,
                 move |data: &[i32], _| {
                     handle_loopback_samples(
+                        &paused,
                         data,
                         channels,
                         |s| s as f32 / (i32::MAX as f32 + 1.0),
@@ -1090,6 +1110,7 @@ fn run_loopback_thread(
                 &config,
                 move |data: &[u16], _| {
                     handle_loopback_samples(
+                        &paused,
                         data,
                         channels,
                         |s| (s as f32 - 32_768.0) / 32_768.0,
@@ -1114,6 +1135,7 @@ fn run_loopback_thread(
                 &config,
                 move |data: &[i8], _| {
                     handle_loopback_samples(
+                        &paused,
                         data,
                         channels,
                         |s| s as f32 / 128.0,
@@ -1138,6 +1160,7 @@ fn run_loopback_thread(
                 &config,
                 move |data: &[u8], _| {
                     handle_loopback_samples(
+                        &paused,
                         data,
                         channels,
                         |s| (s as f32 - 128.0) / 128.0,
@@ -1161,8 +1184,11 @@ fn run_loopback_thread(
             ));
         }
     }
-    .map_err(|e| format!("Не удалось открыть поток захвата системного звука: {e}"))?;
+    .map_err(|e| format!("Не удалось открыть поток системного звука. Проверьте устройство и разрешения на захват аудио. {e}"))?;
 
+    if !matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        return Ok(());
+    }
     stream
         .play()
         .map_err(|e| format!("Не удалось запустить захват системного звука: {e}"))?;
@@ -1204,7 +1230,7 @@ fn handle_samples<T: Copy>(
         *frames_acc = frames_acc.saturating_add(resampled.len());
         if *frames_acc >= emit_every_frames {
             *frames_acc = 0;
-            let win = &spec_ring[SPECTRUM_WINDOW_LEN - (*spec_filled).max(16).min(SPECTRUM_WINDOW_LEN)..];
+            let win = &spec_ring[SPECTRUM_WINDOW_LEN - (*spec_filled).clamp(16, SPECTRUM_WINDOW_LEN)..];
             level_cb(compute_voice_metrics(win));
         }
         // Non-blocking send so the real-time WASAPI callback never stalls.
@@ -1216,6 +1242,7 @@ fn handle_samples<T: Copy>(
 /// (`downmix_to_mono_f32`) so hard-panned stereo sources remain balanced without distortion.
 #[allow(clippy::too_many_arguments)]
 fn handle_loopback_samples<T: Copy>(
+    paused: &AtomicBool,
     data: &[T],
     channels: usize,
     to_f32: impl Fn(T) -> f32,
@@ -1228,7 +1255,7 @@ fn handle_loopback_samples<T: Copy>(
     spec_ring: &mut [f32; SPECTRUM_WINDOW_LEN],
     spec_filled: &mut usize,
 ) {
-    if data.is_empty() {
+    if paused.load(Ordering::Acquire) || data.is_empty() {
         return;
     }
 
@@ -1244,7 +1271,7 @@ fn handle_loopback_samples<T: Copy>(
         *frames_acc = frames_acc.saturating_add(resampled.len());
         if *frames_acc >= emit_every_frames {
             *frames_acc = 0;
-            let win = &spec_ring[SPECTRUM_WINDOW_LEN - (*spec_filled).max(16).min(SPECTRUM_WINDOW_LEN)..];
+            let win = &spec_ring[SPECTRUM_WINDOW_LEN - (*spec_filled).clamp(16, SPECTRUM_WINDOW_LEN)..];
             level_cb(compute_voice_metrics(win));
         }
         let _ = chunk_tx.try_send(resampled);
@@ -1254,6 +1281,60 @@ fn handle_loopback_samples<T: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resampler_flushes_short_recordings_and_final_frames_once() {
+        for rate in [8_000, 16_000, 44_100, 48_000] {
+            for frames in [0, 1, 16, 43, 1024, rate as usize] {
+                let mut filter = SincResampler::new(rate, 16_000);
+                let mut pcm = vec![0.0; frames];
+                if let Some(last) = pcm.last_mut() {
+                    *last = 1.0;
+                }
+                let mut result = Vec::new();
+                for part in pcm.chunks(13) {
+                    result.extend(filter.process(part));
+                }
+                result.extend(filter.finish());
+                assert_eq!(result.len(), (frames * 16_000).div_ceil(rate as usize));
+                if frames > 0 {
+                    assert!(result.iter().any(|s| s.abs() > 0.001));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paused_loopback_neither_buffers_audio_nor_emits_metrics() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut resampler = SincResampler::new(TARGET_SAMPLE_RATE, TARGET_SAMPLE_RATE);
+        let mut dc = DcBlocker::new();
+        let mut ring = [0.0; SPECTRUM_WINDOW_LEN];
+        let mut filled = 0;
+        let mut frames = 0;
+        for paused in [true, false] {
+            handle_loopback_samples(
+                &AtomicBool::new(paused),
+                &[0.5_f32; 512],
+                1,
+                |s| s,
+                &mut resampler,
+                &mut dc,
+                &tx,
+                &|_| assert!(!paused),
+                &mut frames,
+                512,
+                &mut ring,
+                &mut filled,
+            );
+            if paused {
+                assert!(rx.try_recv().is_err());
+                assert_eq!(filled, 0);
+            } else {
+                assert_eq!(rx.try_recv().unwrap()[0], 0.5);
+            }
+        }
+    }
 
     #[test]
     fn downmix_stereo_to_mono() {
@@ -1417,9 +1498,25 @@ mod tests {
     }
 
     #[test]
+    fn loopback_never_implicitly_selects_a_microphone() {
+        let mic = AudioDeviceInfo { name: "USB Microphone".into(), is_default: true };
+        let inputs = prioritize_loopback(vec![mic.clone()], is_linux_loopback_name);
+        assert!(!inputs[0].is_default);
+        let source = AudioDeviceInfo { name: "BlackHole 2ch".into(), is_default: false };
+        let inputs = prioritize_loopback(vec![mic, source], is_macos_virtual_loopback_name);
+        assert_eq!(inputs[0].name, "BlackHole 2ch");
+        assert!(inputs[0].is_default && !inputs[1].is_default);
+        assert!(prioritize_loopback(vec![], is_linux_loopback_name).is_empty());
+    }
+
+    #[test]
     fn loopback_device_name_classifiers_match_platform_drivers() {
         assert!(is_linux_loopback_name("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor"));
         assert!(is_linux_loopback_name("PulseAudio Loopback Source"));
+        assert!(is_linux_loopback_name("Monitor of Built-in Audio Analog Stereo"));
+        assert!(is_linux_loopback_name("hw:Loopback,1,0"));
+        assert!(!is_linux_loopback_name("USB Monitor Microphone"));
+        assert!(!is_linux_loopback_name("Monitor Webcam"));
         assert!(!is_linux_loopback_name("USB Condenser Microphone"));
 
         assert!(is_macos_virtual_loopback_name("BlackHole 2ch"));

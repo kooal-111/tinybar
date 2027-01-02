@@ -1,3 +1,4 @@
+import { t } from '../../lib/i18n';
 interface LiveTranscriptTextProps {
   committed: string;
   partial: string;
@@ -14,7 +15,7 @@ interface LiveTranscriptTextProps {
 export default function LiveTranscriptText({
   committed,
   partial,
-  placeholder = 'Слушаю… говорите естественно',
+  placeholder = t('Слушаю… говорите естественно'),
   active = false,
   singleLine = false,
   className,

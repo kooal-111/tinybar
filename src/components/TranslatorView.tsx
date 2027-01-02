@@ -1,3 +1,5 @@
+import TinySelect from './ui/TinySelect';
+import { t } from '../lib/i18n';
 import type { ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -10,7 +12,6 @@ import {
 import type {
   AppSettings,
   GenderOption,
-  LanguageOption,
   ModelPackInfo,
   TranslateBeam,
   TranslateTone,
@@ -23,7 +24,7 @@ import {
   SOURCE_TRANSLATE_LANGUAGES,
   TRANSLATE_LANGUAGES,
 } from '../types';
-import { SearchIcon, SparklesIcon, SwapIcon } from './ui/Icons';
+import { SparklesIcon, SwapIcon } from './ui/Icons';
 import SegmentedControl from './ui/SegmentedControl';
 import TactileCopyButton from './ui/TactileCopyButton';
 
@@ -56,153 +57,8 @@ export function renderSafeHtmlTokens(text: string, highlightHtml: boolean): Reac
   });
 }
 
-interface SearchableLangSelectProps {
-  label: string;
-  value: string;
-  options: LanguageOption[];
-  onChange: (code: string) => void;
-}
-
-function SearchableLangSelect({
-  label,
-  value,
-  options,
-  onChange,
-}: SearchableLangSelectProps) {
-  const [open, setOpen] = useState(false);
-  const [filter, setFilter] = useState('');
-  const [highlightedIdx, setHighlightedIdx] = useState(0);
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const triggerBtnRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDocClick = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setOpen(false);
-        triggerBtnRef.current?.focus();
-      }
-    };
-    document.addEventListener('mousedown', onDocClick);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDocClick);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
-
-  const filtered = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    if (!q) return options;
-    return options.filter(
-      (opt) =>
-        opt.label.toLowerCase().includes(q) ||
-        opt.code.toLowerCase().includes(q) ||
-        opt.short.toLowerCase().includes(q)
-    );
-  }, [options, filter]);
-
-  return (
-    <div className="lang-select-wrap" ref={wrapRef}>
-      <select
-        className="select"
-        aria-label={label}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-      >
-        {options.map((l) => (
-          <option key={l.code} value={l.code}>
-            {l.label}
-          </option>
-        ))}
-      </select>
-
-      <button
-        ref={triggerBtnRef}
-        type="button"
-        className={`lang-search-trigger${open ? ' open' : ''}`}
-        title={`Быстрый поиск языка (${options.length})`}
-        aria-label={`${label}: быстрый поиск по 82 языкам`}
-        aria-expanded={open}
-        onClick={() => {
-          setFilter('');
-          setHighlightedIdx(0);
-          setOpen((v) => !v);
-        }}
-      >
-        <SearchIcon size={13.5} />
-      </button>
-
-      {open && (
-        <div className="lang-popover" role="dialog" aria-label={`Поиск: ${label}`}>
-          <input
-            type="search"
-            className="search-input"
-            placeholder="Поиск среди 82 языков…"
-            aria-label="Строка поиска языка"
-            autoFocus
-            value={filter}
-            onChange={(e) => {
-              setFilter(e.target.value);
-              setHighlightedIdx(0);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setHighlightedIdx((prev) =>
-                  filtered.length > 0 ? (prev + 1) % filtered.length : 0
-                );
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setHighlightedIdx((prev) =>
-                  filtered.length > 0 ? (prev - 1 + filtered.length) % filtered.length : 0
-                );
-              } else if (e.key === 'Enter' && filtered[highlightedIdx]) {
-                e.preventDefault();
-                onChange(filtered[highlightedIdx].code);
-                setOpen(false);
-                triggerBtnRef.current?.focus();
-              }
-            }}
-          />
-          <div className="lang-popover-list" role="listbox" aria-label={label}>
-            {filtered.map((opt, idx) => (
-              <button
-                key={opt.code}
-                type="button"
-                role="option"
-                aria-selected={opt.code === value}
-                className={`lang-popover-opt${opt.code === value ? ' selected' : ''}${
-                  idx === highlightedIdx ? ' highlighted' : ''
-                }`}
-                onClick={() => {
-                  onChange(opt.code);
-                  setOpen(false);
-                  triggerBtnRef.current?.focus();
-                }}
-              >
-                <span>{opt.label}</span>
-                <span className="mono">{opt.short}</span>
-              </button>
-            ))}
-            {filtered.length === 0 && (
-              <span className="setting-desc" style={{ padding: '6px 8px' }}>
-                Язык не найден
-              </span>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 interface TranslatorViewProps {
+  visible: boolean;
   settings: AppSettings;
   models?: ModelPackInfo[];
   incomingPayload?: { text: string; srcLang?: string; tgtLang?: string } | null;
@@ -213,6 +69,7 @@ interface TranslatorViewProps {
 }
 
 export default function TranslatorView({
+  visible,
   settings,
   models = [],
   incomingPayload,
@@ -225,7 +82,7 @@ export default function TranslatorView({
   const [tgtLang, setTgtLang] = useState<string>(settings.default_tgt_lang || 'en');
   const [detectedSrc, setDetectedSrc] = useState<string | null>(null);
   const [isHtml, setIsHtml] = useState<boolean>(settings.translate_is_html);
-  const [autoTranslate, setAutoTranslate] = useState<boolean>(settings.translate_auto ?? true);
+  const autoTranslate = settings.translate_auto ?? true;
   const [tone, setTone] = useState<TranslateTone>('neutral');
   const [speakerGender, setSpeakerGender] = useState<GenderOption>('none');
   const [addresseeGender, setAddresseeGender] = useState<GenderOption>('none');
@@ -233,18 +90,9 @@ export default function TranslatorView({
   const [beam, setBeam] = useState<TranslateBeam>(settings.translate_beam || 4);
   const [swapRotated, setSwapRotated] = useState<boolean>(false);
   const [downloadingPackId, setDownloadingPackId] = useState<string | null>(null);
-  const syncedDefaultsRef = useRef(false);
   const skipNextDebounceRef = useRef(false);
-
-  useEffect(() => {
-    if (syncedDefaultsRef.current) return;
-    setSrcLang(settings.default_src_lang || 'auto');
-    setTgtLang(settings.default_tgt_lang || 'en');
-    setIsHtml(settings.translate_is_html);
-    setAutoTranslate(settings.translate_auto ?? true);
-    setBeam(settings.translate_beam || 4);
-    syncedDefaultsRef.current = true;
-  }, [settings]);
+  const debounceTimer = useRef<number | undefined>(undefined);
+  const consumedPayload = useRef<TranslatorViewProps['incomingPayload']>(null);
 
   const [inputText, setInputText] = useState<string>(IS_TAURI_RUNTIME ? '' : HTML_EXAMPLE_RU);
   const [outputText, setOutputText] = useState<string>(
@@ -256,6 +104,15 @@ export default function TranslatorView({
   const [translating, setTranslating] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const activeReqIdRef = useRef<string>('');
+  const invalidateTranslation = () => {
+    window.clearTimeout(debounceTimer.current);
+    activeReqIdRef.current = '';
+    skipNextDebounceRef.current = false;
+    setTranslating(false);
+    setOutputText('');
+    setElapsedMs(0);
+    setErrorMsg(null);
+  };
 
   useEffect(() => {
     let active = true;
@@ -321,14 +178,18 @@ export default function TranslatorView({
       plural?: boolean;
       recordHistory?: boolean;
     }) => {
+      window.clearTimeout(debounceTimer.current);
       const text = (override?.text ?? inputText).trim();
       if (!text) {
+        activeReqIdRef.current = '';
+        setTranslating(false);
         setOutputText('');
         setDetectedSrc(null);
         return;
       }
       const reqId = `tr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       activeReqIdRef.current = reqId;
+      setOutputText('');
       setTranslating(true);
       setErrorMsg(null);
       try {
@@ -352,7 +213,7 @@ export default function TranslatorView({
       } catch (err) {
         if (activeReqIdRef.current === reqId) {
           setTranslating(false);
-          setErrorMsg(extractErrorMessage(err, 'Ошибка перевода'));
+          setErrorMsg(extractErrorMessage(err, t('Ошибка перевода')));
         }
       }
     },
@@ -361,11 +222,11 @@ export default function TranslatorView({
 
   // 320 ms debounced live auto-translation while typing
   useEffect(() => {
-    if (!autoTranslate) return;
     if (skipNextDebounceRef.current) {
       skipNextDebounceRef.current = false;
       return;
     }
+    if (!autoTranslate) return;
     if (!inputText.trim()) {
       setOutputText('');
       setDetectedSrc(null);
@@ -373,11 +234,11 @@ export default function TranslatorView({
     }
     if (missingPack) return;
 
-    const timer = window.setTimeout(() => {
+    debounceTimer.current = window.setTimeout(() => {
       void runTranslate({ recordHistory: false });
     }, 320);
 
-    return () => window.clearTimeout(timer);
+    return () => window.clearTimeout(debounceTimer.current);
   }, [
     autoTranslate,
     inputText,
@@ -394,10 +255,12 @@ export default function TranslatorView({
   ]);
 
   useEffect(() => {
-    if (!incomingPayload) return;
+    if (!incomingPayload || consumedPayload.current === incomingPayload) return;
+    consumedPayload.current = incomingPayload;
     const nextSrc = incomingPayload.srcLang || srcLang;
     const nextTgt = incomingPayload.tgtLang || tgtLang;
-    skipNextDebounceRef.current = true;
+    skipNextDebounceRef.current = incomingPayload.text !== inputText || nextSrc !== srcLang || nextTgt !== tgtLang;
+    setDetectedSrc(null);
     setInputText(incomingPayload.text);
     setSrcLang(nextSrc);
     setTgtLang(nextTgt);
@@ -408,7 +271,7 @@ export default function TranslatorView({
       recordHistory: true,
     });
     onIncomingConsumed?.();
-  }, [incomingPayload, onIncomingConsumed, runTranslate, srcLang, tgtLang]);
+  }, [incomingPayload, onIncomingConsumed, runTranslate, srcLang, tgtLang, inputText]);
 
   const handleSwap = () => {
     setSwapRotated((v) => !v);
@@ -416,15 +279,18 @@ export default function TranslatorView({
       srcLang === 'auto' ? detectedSrc || 'ru' : srcLang;
     const nextSrc = tgtLang;
     const nextTgt = resolvedCurrentSrc;
-    skipNextDebounceRef.current = true;
+    const nextInput = !translating && outputText ? outputText : inputText;
+    skipNextDebounceRef.current = nextInput !== inputText || nextSrc !== srcLang || nextTgt !== tgtLang;
+    setInputText(nextInput);
     setDetectedSrc(null);
     setSrcLang(nextSrc);
     setTgtLang(nextTgt);
-    void runTranslate({ src: nextSrc, tgt: nextTgt, recordHistory: false });
+    void runTranslate({ text: nextInput, src: nextSrc, tgt: nextTgt, recordHistory: false });
   };
 
   const handleLoadHtmlExample = () => {
-    skipNextDebounceRef.current = true;
+    skipNextDebounceRef.current = srcLang !== 'ru' || tgtLang !== 'en' || !isHtml || inputText !== HTML_EXAMPLE_RU;
+    setDetectedSrc(null);
     setSrcLang('ru');
     setTgtLang('en');
     setIsHtml(true);
@@ -440,7 +306,6 @@ export default function TranslatorView({
 
   const handleToggleAutoTranslate = () => {
     const next = !autoTranslate;
-    setAutoTranslate(next);
     if (onUpdateSettings) {
       void onUpdateSettings({
         ...settings,
@@ -456,13 +321,10 @@ export default function TranslatorView({
       await downloadModel(pack.id);
       await onRefreshModels?.();
       setDownloadingPackId(null);
-      onToast(`${pack.name} установлена`);
-      if (inputText.trim()) {
-        void runTranslate({ recordHistory: false });
-      }
+      onToast(t('{name} установлена', { name: pack.name }));
     } catch (err) {
       setDownloadingPackId(null);
-      setErrorMsg(extractErrorMessage(err, 'Не удалось скачать языковой пакет'));
+      setErrorMsg(extractErrorMessage(err, t('Не удалось скачать языковой пакет')));
     }
   };
 
@@ -470,35 +332,33 @@ export default function TranslatorView({
     if (!outputText) return false;
     try {
       await copyText(outputText);
-      onToast('Перевод скопирован');
+      onToast(t('Перевод скопирован'));
       return true;
     } catch {
-      onToast('Не удалось скопировать перевод');
+      onToast(t('Не удалось скопировать перевод'));
       return false;
     }
   };
 
+  if (!visible) return null;
+
   return (
-    <section className="tab-panel" aria-label="Переводчик">
+    <section className="tab-panel translator-view" aria-label={t('Переводчик')}>
       <div className="panel-header">
         <div>
-          <h1 className="panel-title">Переводчик (82 языка)</h1>
-          <p className="panel-sub">
-            Локальный автоперевод на все 82 языка с автоопределением и сохранением HTML-тегов Telegram
-          </p>
+          <h1 className="panel-title">{t('Переводчик')}</h1>
+          <p className="panel-sub">{t('82 языка · Автоопределение языка и поддержка HTML.')}</p>
         </div>
         <button type="button" className="btn btn-sm" onClick={handleLoadHtmlExample}>
           <SparklesIcon size={13} />
-          <span>Пример с HTML</span>
+          <span>{t('Пример с HTML')}</span>
         </button>
       </div>
 
       {missingPack && (
         <div className="pack-notice" role="status">
           <span>
-            {`Для выбранной языковой пары нужен пакет «${missingPack.name}» (${formatSizeMb(
-              missingPack.size_mb
-            )}).`}
+            {t('Для выбранной языковой пары нужен пакет «{name}» ({size}).', { name: missingPack.name, size: formatSizeMb(missingPack.size_mb) })}
           </span>
           <button
             type="button"
@@ -507,8 +367,8 @@ export default function TranslatorView({
             onClick={() => void handleDownloadMissingPack(missingPack)}
           >
             {downloadingPackId === missingPack.id
-              ? 'Скачиваю…'
-              : `Скачать пакет (${formatSizeMb(missingPack.size_mb)})`}
+              ? t('Скачиваю…')
+              : t('Скачать пакет ({size})', { size: formatSizeMb(missingPack.size_mb) })}
           </button>
         </div>
       )}
@@ -517,43 +377,49 @@ export default function TranslatorView({
         <div className="inline-alert err" role="alert">
           <span>{errorMsg}</span>
           <button type="button" className="btn btn-xs" onClick={() => setErrorMsg(null)}>
-            Закрыть
+            {t('Закрыть')}
           </button>
         </div>
       )}
 
       <div className="lang-bar">
-        <SearchableLangSelect
-          label="Исходный язык"
+        <TinySelect
+          label={t('Исходный язык')}
           value={srcLang}
           options={SOURCE_TRANSLATE_LANGUAGES}
           onChange={(code) => {
+            if (code === srcLang) return;
+            invalidateTranslation();
             setDetectedSrc(null);
             setSrcLang(code);
           }}
         />
 
         {srcLang === 'auto' && detectedSrc && (
-          <span className="badge ok" title="Автоматически определённый язык">
-            {`Авто: ${formatLangShort(detectedSrc)}`}
+          <span className="badge ok" title={t('Автоматически определённый язык')}>
+            {t('Авто: {lang}', { lang: formatLangShort(detectedSrc) })}
           </span>
         )}
 
         <button
           type="button"
           className={`swap-btn${swapRotated ? ' rotated' : ''}`}
-          title="Поменять языки местами"
-          aria-label="Поменять языки местами"
+          title={t('Поменять языки местами')}
+          aria-label={t('Поменять языки местами')}
           onClick={handleSwap}
         >
           <SwapIcon size={14} />
         </button>
 
-        <SearchableLangSelect
-          label="Целевой язык"
+        <TinySelect
+          label={t('Целевой язык')}
           value={tgtLang}
           options={TRANSLATE_LANGUAGES}
-          onChange={setTgtLang}
+          onChange={(code) => {
+            if (code === tgtLang) return;
+            invalidateTranslation();
+            setTgtLang(code);
+          }}
         />
 
         <button
@@ -561,10 +427,10 @@ export default function TranslatorView({
           className={`toggle-pill${autoTranslate ? ' active' : ''}`}
           aria-pressed={autoTranslate}
           style={{ marginLeft: 'auto' }}
-          title="Переводить автоматически через 320 мс после ввода текста"
+          title={t('Переводить автоматически через 320 мс после ввода текста')}
           onClick={handleToggleAutoTranslate}
         >
-          Автоперевод
+          {t('Автоперевод')}
         </button>
 
         <button
@@ -573,109 +439,130 @@ export default function TranslatorView({
           aria-pressed={isHtml}
           onClick={() => {
             const next = !isHtml;
+            invalidateTranslation();
             setIsHtml(next);
             if (!autoTranslate) {
               void runTranslate({ html: next, recordHistory: false });
             }
           }}
         >
-          HTML / Эмодзи
+          {t('HTML / Эмодзи')}
         </button>
       </div>
 
-      <div className="options-row">
-        <span className="options-label">Тон:</span>
-        <SegmentedControl<TranslateTone>
-          ariaLabel="Тон обращения"
-          size="sm"
-          value={tone}
-          onChange={(nextTone) => {
-            setTone(nextTone);
-            if (!autoTranslate) {
-              void runTranslate({ toneVal: nextTone, recordHistory: false });
-            }
-          }}
-          options={[
-            { value: 'neutral', label: 'Нейтральный' },
-            { value: 'informal', label: 'На «ты»' },
-            { value: 'formal', label: 'На «Вы»' },
-          ]}
-        />
-
-        <span className="options-label">Я:</span>
-        <select
-          className="select"
-          aria-label="Род говорящего"
-          value={speakerGender}
-          onChange={(e) => setSpeakerGender(e.target.value as GenderOption)}
-        >
-          <option value="none">Не указывать</option>
-          <option value="m">Муж.</option>
-          <option value="f">Жен.</option>
-        </select>
-
-        <span className="options-label">Собеседник:</span>
-        <select
-          className="select"
-          aria-label="Род собеседника"
-          value={addresseeGender}
-          onChange={(e) => setAddresseeGender(e.target.value as GenderOption)}
-        >
-          <option value="none">Авто</option>
-          <option value="m">Муж.</option>
-          <option value="f">Жен.</option>
-        </select>
-
-        <button
-          type="button"
-          className={`toggle-pill${pluralYou ? ' active' : ''}`}
-          aria-pressed={pluralYou}
-          style={{ padding: '4px 9px' }}
-          onClick={() => setPluralYou((v) => !v)}
-        >
-          Вы (мн.)
-        </button>
-
-        <div className="options-spacer">
-          <SegmentedControl<TranslateBeam>
-            ariaLabel="Качество перевода"
+      <details className="translation-settings">
+        <summary>{t('Тон, обращение и качество перевода')}</summary>
+        <div className="options-row">
+          <span className="options-label">{t('Тон:')}</span>
+          <SegmentedControl<TranslateTone>
+            ariaLabel={t('Тон обращения')}
             size="sm"
-            value={beam}
-            onChange={(b) => {
-              setBeam(b);
+            value={tone}
+            onChange={(nextTone) => {
+              if (nextTone === tone) return;
+              invalidateTranslation();
+              setTone(nextTone);
               if (!autoTranslate) {
-                void runTranslate({ beamVal: b, recordHistory: false });
+                void runTranslate({ toneVal: nextTone, recordHistory: false });
               }
             }}
             options={[
-              { value: 1, label: 'Быстрый' },
-              { value: 2, label: 'Баланс' },
-              { value: 4, label: 'Точный' },
+              { value: 'neutral', label: t('Нейтральный') },
+              { value: 'informal', label: t('На «ты»') },
+              { value: 'formal', label: t('На «Вы»') },
             ]}
           />
+
+          <span className="options-label">{t('Я:')}</span>
+          <TinySelect
+            label={t('Род говорящего')}
+            value={speakerGender}
+            onChange={(next) => {
+              invalidateTranslation();
+              setSpeakerGender(next as GenderOption);
+            }}
+            options={[
+              { code: 'none', label: t('Не указывать') },
+              { code: 'm', label: t('Муж.') },
+              { code: 'f', label: t('Жен.') },
+            ]}
+          />
+
+          <span className="options-label">{t('Собеседник:')}</span>
+          <TinySelect
+            label={t('Род собеседника')}
+            value={addresseeGender}
+            onChange={(next) => {
+              invalidateTranslation();
+              setAddresseeGender(next as GenderOption);
+            }}
+            options={[
+              { code: 'none', label: t('Авто') },
+              { code: 'm', label: t('Муж.') },
+              { code: 'f', label: t('Жен.') },
+            ]}
+          />
+
+          <button
+            type="button"
+            className={`toggle-pill${pluralYou ? ' active' : ''}`}
+            aria-pressed={pluralYou}
+            style={{ padding: '4px 9px' }}
+            onClick={() => {
+              invalidateTranslation();
+              setPluralYou((v) => !v);
+            }}
+          >
+            {t('Вы (мн.)')}
+          </button>
+
+          <div className="options-spacer">
+            <SegmentedControl<TranslateBeam>
+              ariaLabel={t('Качество перевода')}
+              size="sm"
+              value={beam}
+              onChange={(b) => {
+                if (b === beam) return;
+                invalidateTranslation();
+                setBeam(b);
+                if (!autoTranslate) {
+                  void runTranslate({ beamVal: b, recordHistory: false });
+                }
+              }}
+              options={[
+                { value: 1, label: t('Быстрый') },
+                { value: 2, label: t('Баланс') },
+                { value: 4, label: t('Точный') },
+              ]}
+            />
+          </div>
         </div>
-      </div>
+      </details>
 
       <div className="tr-grid">
         <div className="pane-box">
           <div className="pane-label">
-            <span>Исходный текст</span>
-            <span className="mono">{`is_html: ${String(isHtml)}`}</span>
+            <span>{t('Исходный текст')}</span>
+            {isHtml && <span className="mono">HTML</span>}
           </div>
           <textarea
             className="textarea mono"
-            aria-label="Исходный текст для перевода"
+            aria-label={t('Исходный текст для перевода')}
             value={inputText}
-            onChange={(e) => setInputText(e.target.value)}
-            placeholder="Введите или вставьте текст на любом из 82 языков…"
+            onChange={(e) => {
+              invalidateTranslation();
+              setDetectedSrc(null);
+              setInputText(e.target.value);
+            }}
+            placeholder={t('Введите или вставьте текст на любом из 82 языков…')}
           />
         </div>
 
         <div className="pane-box">
           <div className="pane-label">
-            <span>Перевод</span>
+            <span>{t('Перевод')}</span>
             <span className="tabular">
-              {translating ? 'Потоковый вывод…' : `${formatSecondsRu(elapsedMs)} • beam=${beam}`}
+              {translating ? t('Перевожу…') : `${formatSecondsRu(elapsedMs)} • beam=${beam}`}
             </span>
           </div>
           <div
@@ -689,7 +576,7 @@ export default function TranslatorView({
                 {translating && <span className="live-voice-caret" aria-hidden="true" />}
               </>
             ) : (
-              <span style={{ color: 'var(--text-muted)' }}>Здесь появится перевод…</span>
+              <span style={{ color: 'var(--text-muted)' }}>{t('Здесь появится перевод…')}</span>
             )}
           </div>
         </div>
@@ -697,7 +584,7 @@ export default function TranslatorView({
 
       <div className="studio-footer">
         <span className="meta-count">
-          Теги &lt;b&gt;, &lt;a&gt;, &lt;spoiler&gt;, &lt;code&gt; и эмодзи сохраняются автоматически
+          {isHtml ? t('HTML-теги сохраняются') : t('Обычный текст')}
         </span>
         <div className="footer-actions">
           <button
@@ -706,11 +593,11 @@ export default function TranslatorView({
             disabled={translating || !inputText.trim()}
             onClick={() => void runTranslate({ recordHistory: true })}
           >
-            {translating ? 'Перевожу…' : 'Перевести'}
+            {translating ? t('Перевожу…') : t('Перевести')}
           </button>
           <TactileCopyButton
             variant="primary"
-            label="Копировать перевод"
+            label={t('Копировать перевод')}
             disabled={!outputText}
             onCopy={handleCopy}
           />

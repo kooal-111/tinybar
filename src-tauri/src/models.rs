@@ -153,13 +153,11 @@ fn verify_model_header(dst_path: &Path, header: &[u8], total_bytes: u64) -> Resu
                 ));
             }
         }
-        "onnx" => {
-            if total_bytes < 1024 {
-                return Err(format!(
-                    "Файл ONNX-модели слишком мал или повреждён: {}",
-                    dst_path.display()
-                ));
-            }
+        "onnx" if total_bytes < 1024 => {
+            return Err(format!(
+                "Файл ONNX-модели слишком мал или повреждён: {}",
+                dst_path.display()
+            ));
         }
         _ => {}
     }
@@ -288,7 +286,7 @@ impl ModelManager {
     pub fn new_default() -> Result<Self, String> {
         let dir = ProjectDirs::from("dev", "tinybar", "TinyBar")
             .map(|p| p.data_local_dir().join("models"))
-            .unwrap_or_else(|| PathBuf::from("tinybar_models"));
+            .ok_or_else(|| "No local model directory available".to_string())?;
         Self::new_at(dir)
     }
 

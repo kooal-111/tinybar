@@ -3,13 +3,6 @@ use std::thread;
 use std::time::Duration;
 use tracing::warn;
 
-/// Window backdrop vibrancy style supported on Windows 11.
-#[derive(Debug, Clone, Copy)]
-pub enum VibrancyKind {
-    Mica,
-    Acrylic,
-}
-
 #[cfg(windows)]
 const MONITOR_MARGIN_PX: i32 = 12;
 #[cfg(windows)]
@@ -304,15 +297,34 @@ fn clipboard_seq_number() -> u32 {
     0
 }
 
+/// X11 and Wayland serve selections lazily. Keep one connection alive while the
+/// application runs, including across command boundaries and delayed clipboard restore.
+pub fn open_clipboard() -> Result<arboard::Clipboard, arboard::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        static OWNER: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+        let mut owner = OWNER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if owner.is_none() {
+            *owner = Some(arboard::Clipboard::new()?);
+        }
+    }
+    arboard::Clipboard::new()
+}
+
 /// Copies the currently selected text from `prev_hwnd` using `Ctrl+C` while preserving
 /// the user's previous clipboard text.
 pub fn copy_selected_text_from_foreground(prev_hwnd: isize) -> Result<String, String> {
+    #[cfg(windows)]
+    if prev_hwnd == 0 {
+        return Err("Не удалось определить окно с выделенным текстом.".to_string());
+    }
     let prev_text = {
-        let mut clip = arboard::Clipboard::new()
+        let mut clip = open_clipboard()
             .map_err(|e| format!("Не удалось открыть буфер обмена: {e}"))?;
         let existing = clip.get_text().ok();
         if existing.is_some() {
-            let _ = clip.set_text(String::new());
+            clip.set_text(String::new())
+                .map_err(|e| format!("Не удалось подготовить буфер обмена: {e}"))?;
         }
         existing
     };
@@ -327,7 +339,11 @@ pub fn copy_selected_text_from_foreground(prev_hwnd: isize) -> Result<String, St
     release_modifier_keys();
 
     let seq_before = clipboard_seq_number();
-    let send_res = send_ctrl_c();
+    let send_res = if cfg!(windows) && capture_foreground_window() != prev_hwnd {
+        Err("Не удалось вернуть фокус в окно с выделенным текстом.".to_string())
+    } else {
+        send_ctrl_c()
+    };
     if send_res.is_ok() {
         let mut waited = 0u64;
         while waited < COPY_POLL_MAX_MS {
@@ -340,7 +356,7 @@ pub fn copy_selected_text_from_foreground(prev_hwnd: isize) -> Result<String, St
     }
 
     let captured = {
-        let mut clip = arboard::Clipboard::new()
+        let mut clip = open_clipboard()
             .map_err(|e| format!("Не удалось прочитать буфер обмена: {e}"))?;
         let new_text = if send_res.is_ok() {
             clip.get_text().ok()
@@ -379,7 +395,7 @@ pub fn paste_text_into_window(
     let paste_gen = PASTE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
 
     let prev_text = {
-        let mut clip = arboard::Clipboard::new()
+        let mut clip = open_clipboard()
             .map_err(|e| format!("Не удалось открыть буфер обмена: {e}"))?;
         let existing = if restore_clipboard {
             clip.get_text().ok()
@@ -394,8 +410,17 @@ pub fn paste_text_into_window(
     let seq_after_set = clipboard_seq_number();
     restore_foreground_window(target_hwnd);
     thread::sleep(Duration::from_millis(PASTE_FOCUS_WAIT_MS));
-    release_modifier_keys();
-    send_ctrl_v()?;
+    // Never inject into another window or paste unrelated clipboard contents.
+    let result = if cfg!(windows) && capture_foreground_window() != target_hwnd {
+        Err("Не удалось вернуть фокус в целевое окно. Вставка отменена.".to_string())
+    } else if PASTE_GENERATION.load(Ordering::Acquire) != paste_gen
+        || !clipboard_matches(seq_after_set, &expected)
+    {
+        Err("Буфер обмена изменился. Вставка отменена.".to_string())
+    } else {
+        release_modifier_keys();
+        send_ctrl_v()
+    };
 
     if restore_clipboard {
         if let Some(prev) = prev_text {
@@ -410,7 +435,7 @@ pub fn paste_text_into_window(
                     if seq_after_set != 0 && clipboard_seq_number() != seq_after_set {
                         return;
                     }
-                    let Ok(mut clip) = arboard::Clipboard::new() else {
+                    let Ok(mut clip) = open_clipboard() else {
                         return;
                     };
                     if let Ok(current) = clip.get_text() {
@@ -424,10 +449,21 @@ pub fn paste_text_into_window(
         }
     }
 
-    Ok(())
+    result
 }
 
-/// Returns the current process working-set RAM usage in megabytes (`0.0` off Windows).
+fn clipboard_matches(sequence: u32, expected: &str) -> bool {
+    if sequence != 0 {
+        return clipboard_seq_number() == sequence;
+    }
+    // macOS and Linux have no Win32 clipboard sequence. Check the actual
+    // contents after focus changes, before asking another app to paste.
+    open_clipboard()
+        .and_then(|mut clip| clip.get_text())
+        .is_ok_and(|text| text == expected)
+}
+
+/// Returns current working-set or resident RAM in MiB, or zero when unavailable.
 pub fn current_process_ram_mb() -> f64 {
     #[cfg(windows)]
     {
@@ -461,28 +497,25 @@ pub fn current_process_ram_mb() -> f64 {
     #[cfg(target_os = "macos")]
     {
         let pid = std::process::id().to_string();
-        if let Ok(out) = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &pid])
-            .output()
-        {
-            if let Ok(s) = std::str::from_utf8(&out.stdout) {
-                if let Ok(kb) = s.trim().parse::<f64>() {
-                    return kb / 1024.0;
-                }
-            }
-        }
-        0.0
+        run_helper(
+            std::process::Command::new("/bin/ps").args(["-o", "rss=", "-p", &pid]),
+            Duration::from_secs(1),
+        )
+        .ok()
+        .and_then(|rss| rss.parse::<f64>().ok())
+        .unwrap_or_default() / 1024.0
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            if let Some(rss_pages) = statm.split_whitespace().nth(1) {
-                if let Ok(pages) = rss_pages.parse::<f64>() {
-                    return (pages * 4096.0) / (1024.0 * 1024.0);
-                }
-            }
-        }
-        0.0
+        // VmRSS is in KiB even when the kernel uses non-4K pages.
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse::<f64>().ok()
+                })
+            })
+            .unwrap_or_default() / 1024.0
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
@@ -490,48 +523,24 @@ pub fn current_process_ram_mb() -> f64 {
     }
 }
 
-/// Applies Windows 11 Mica or Acrylic backdrop vibrancy gracefully without panicking
-/// on older OS builds or unsupported window states.
-pub fn apply_window_vibrancy(
-    window: &tauri::WebviewWindow,
-    kind: VibrancyKind,
-    is_dark: Option<bool>,
-) {
+/// Auxiliary windows must keep transparent pixels outside their CSS shapes.
+pub fn apply_window_vibrancy(window: &tauri::WebviewWindow, is_dark: Option<bool>) {
     #[cfg(windows)]
-    {
-        let result = match kind {
-            VibrancyKind::Mica => window_vibrancy::apply_mica(window, is_dark),
-            VibrancyKind::Acrylic => {
-                let tint = match is_dark {
-                    Some(true) => Some((24, 24, 28, 175)),
-                    Some(false) => Some((246, 246, 250, 190)),
-                    None => Some((32, 32, 36, 160)),
-                };
-                window_vibrancy::apply_acrylic(window, tint)
-            }
-        };
-
-        if let Err(err) = result {
-            tracing::debug!("Не удалось применить эффект {kind:?}: {err}");
-        }
+    if let Err(err) = window_vibrancy::apply_mica(window, is_dark) {
+        tracing::debug!("Mica unavailable: {err}");
     }
     #[cfg(target_os = "macos")]
     {
         let _ = is_dark;
-        let radius = match kind {
-            VibrancyKind::Mica | VibrancyKind::Acrylic => Some(12.0),
-        };
         let _ = window_vibrancy::apply_vibrancy(
             window,
             window_vibrancy::NSVisualEffectMaterial::HudWindow,
             None,
-            radius,
+            Some(12.0),
         );
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (window, kind, is_dark);
-    }
+    let _ = (window, is_dark);
 }
 
 #[cfg(windows)]
@@ -570,39 +579,87 @@ fn send_ctrl_c() -> Result<(), String> {
     send_ctrl_chord(VK_C)
 }
 
-#[cfg(target_os = "macos")]
-fn send_ctrl_c() -> Result<(), String> {
-    let status = std::process::Command::new("osascript")
-        .args([
-            "-e",
-            "tell application \"System Events\" to keystroke \"c\" using command down",
-        ])
-        .status()
-        .map_err(|e| format!("Failed to invoke osascript for Cmd+C: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("Grant Accessibility permission to TinyBar in System Settings → Privacy & Security → Accessibility.".to_string())
+/// Capture stdout in an anonymous file so a full pipe or an inherited writer cannot
+/// prevent the parent from checking its deadline. Never log potentially sensitive output.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+pub(crate) fn run_helper(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read, Seek};
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let mut output = tempfile::tempfile()?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(Stdio::null())
+        .spawn()?;
+    let started = Instant::now();
+    loop {
+        let failure = match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(status)) => return Err(Error::other(status.to_string())),
+            Ok(None) if started.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(15));
+                continue;
+            }
+            Ok(None) => Error::new(ErrorKind::TimedOut, "Превышено время ожидания"),
+            Err(err) => err,
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(failure);
     }
+    const MAX_TEXT_BYTES: u64 = 4 * 1024 * 1024;
+    output.rewind()?;
+    let mut bytes = Vec::new();
+    output.take(MAX_TEXT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TEXT_BYTES {
+        return Err(Error::new(ErrorKind::InvalidData, "Слишком большой объём текста"));
+    }
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn send_platform_chord(key: char) -> Result<(), String> {
+    let script = format!(
+        r#"tell application "System Events" to keystroke "{key}" using command down"#
+    );
+    run_helper(
+        std::process::Command::new("/usr/bin/osascript").args(["-e", &script]),
+        Duration::from_secs(8),
+    )
+    .map(|_| ())
+    .map_err(|err| format!(
+        "Не удалось отправить Cmd+{key}. Разрешите TinyBar «Универсальный доступ» и управление System Events в настройках «Конфиденциальность и безопасность», затем повторите действие. ({err})"
+    ))
 }
 
 #[cfg(target_os = "linux")]
+fn send_platform_chord(key: char) -> Result<(), String> {
+    let mut command;
+    let hint;
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
+    {
+        command = std::process::Command::new("wtype");
+        command.args(["-M", "ctrl", "-k", &key.to_string(), "-m", "ctrl"]);
+        hint = "Для Wayland установите wtype. Если композитор не поддерживает виртуальную клавиатуру, используйте ручное копирование и вставку.";
+    } else {
+        command = std::process::Command::new("xdotool");
+        command.args(["key", "--clearmodifiers", &format!("ctrl+{key}")]);
+        hint = "Для X11 установите xdotool и проверьте доступ к дисплею.";
+    }
+    run_helper(&mut command, Duration::from_secs(3))
+        .map(|_| ())
+        .map_err(|err| format!("Не удалось отправить Ctrl+{key}. {hint} ({err})"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn send_ctrl_c() -> Result<(), String> {
-    if std::process::Command::new("xdotool")
-        .args(["key", "--clearmodifiers", "ctrl+c"])
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return Ok(());
-    }
-    if std::process::Command::new("wtype")
-        .args(["-M", "ctrl", "c", "-m", "ctrl"])
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return Ok(());
-    }
-    Err("Install xdotool (X11) or wtype (Wayland) for automatic selection capture.".to_string())
+    send_platform_chord('c')
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -616,39 +673,9 @@ fn send_ctrl_v() -> Result<(), String> {
     send_ctrl_chord(VK_V)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn send_ctrl_v() -> Result<(), String> {
-    let status = std::process::Command::new("osascript")
-        .args([
-            "-e",
-            "tell application \"System Events\" to keystroke \"v\" using command down",
-        ])
-        .status()
-        .map_err(|e| format!("Failed to invoke osascript for Cmd+V: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("Text copied to clipboard. Grant Accessibility permission for auto-paste.".to_string())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn send_ctrl_v() -> Result<(), String> {
-    if std::process::Command::new("xdotool")
-        .args(["key", "--clearmodifiers", "ctrl+v"])
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return Ok(());
-    }
-    if std::process::Command::new("wtype")
-        .args(["-M", "ctrl", "v", "-m", "ctrl"])
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return Ok(());
-    }
-    Err("Text copied to clipboard. Install xdotool (X11) or wtype (Wayland) for auto-paste.".to_string())
+    send_platform_chord('v')
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -700,4 +727,39 @@ fn send_ctrl_chord(key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn helper_collects_output_and_reports_missing_program() {
+        let output = run_helper(
+            Command::new(std::env::current_exe().unwrap()).arg("--list"),
+            Duration::from_secs(10),
+        ).unwrap();
+        assert!(output.contains("helper_collects_output_and_reports_missing_program"));
+        let missing = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert_eq!(
+            run_helper(&mut Command::new(missing), Duration::from_secs(1)).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+        );
+    }
+
+    #[test]
+    fn helper_timeout_reaps_child() {
+        const CHILD_FLAG: &str = "TINYBAR_HELPER_TIMEOUT_CHILD";
+        if std::env::var_os(CHILD_FLAG).is_some() {
+            thread::sleep(Duration::from_secs(5));
+            return;
+        }
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg("helper_timeout_reaps_child").env(CHILD_FLAG, "1");
+        assert_eq!(
+            run_helper(&mut cmd, Duration::from_millis(100)).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+        );
+    }
 }

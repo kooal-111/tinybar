@@ -1,9 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import TinySelect from './ui/TinySelect';
+import { t } from '../lib/i18n';
+import type { HotkeyStatus } from '../types';
+import { formatShortcut } from '../lib/hotkeyError';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { playEarcon } from '../lib/earcons';
 import { formatPromptPreset } from '../lib/promptPresets';
 import {
   copyText,
   extractErrorMessage,
+  bindEvents,
   listenEvent,
   pasteResult,
   setDictationTranslate,
@@ -24,6 +29,8 @@ import TactileCopyButton from './ui/TactileCopyButton';
 import VoiceSpectrumCanvas from './ui/VoiceSpectrumCanvas';
 
 interface PromptStudioProps {
+  visible: boolean;
+  hotkeyStatuses: HotkeyStatus[];
   settings: AppSettings;
   audioLevel: number;
   audioBands?: readonly number[] | null;
@@ -44,6 +51,8 @@ const DEFAULT_EN = IS_TAURI_RUNTIME
   : 'Review the authentication handler on the backend, find the cause of the intermittent session drop during token refresh, and add a regression test without changing the public API.';
 
 export default function PromptStudio({
+  visible,
+  hotkeyStatuses,
   settings,
   audioLevel,
   audioBands,
@@ -59,97 +68,113 @@ export default function PromptStudio({
   const [partialText, setPartialText] = useState<string>('');
   const [translatedBase, setTranslatedBase] = useState<string>(DEFAULT_EN);
   const [recording, setRecording] = useState<boolean>(false);
+  const [pending, setPending] = useState(false);
+  const [quickRecording, setQuickRecording] = useState(false);
   const [elapsedMs, setElapsedMs] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [detectedLang, setDetectedLang] = useState<string | null>(null);
   const lastStartedRef = useRef<number>(0);
-  const stageRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!recording && settings.dictation_lang) {
-      setLang(settings.dictation_lang);
-    }
-  }, [settings.dictation_lang, recording]);
-
-  useEffect(() => {
-    if (initialText && initialText.trim()) {
-      setSourceText(initialText);
-      setPartialText('');
-      setTranslatedBase('');
-      onInitialTextConsumed?.();
-    }
-  }, [initialText, onInitialTextConsumed]);
-
-  useEffect(() => {
-    let active = true;
-    const unlisteners: Array<() => void> = [];
-
-    const bind = async () => {
-      try {
-        const u1 = await listenEvent('dictation:state', (ev) => {
-          if (!active || ev.mode !== 'studio') return;
-          setRecording(ev.recording);
-          setElapsedMs(ev.elapsed_ms);
-          if (ev.detected_lang) setDetectedLang(ev.detected_lang);
-        });
-        if (!active) {
-          u1();
-          return;
-        }
-        unlisteners.push(u1);
-
-        const u2 = await listenEvent('dictation:transcript', (ev) => {
-          if (!active || ev.mode === 'quick') return;
-          const combined = [ev.committed, ev.partial].filter(Boolean).join(' ').trim();
-          setSourceText(ev.committed || '');
-          if (ev.partial || ev.translated === null) {
-            setPartialText(ev.partial || '');
-          }
-          if (ev.translated !== null) {
-            setTranslatedBase(ev.translated);
-          } else if (!combined) {
-            setTranslatedBase('');
-          }
-          if (ev.detected_lang) setDetectedLang(ev.detected_lang);
-        });
-        if (!active) {
-          u2();
-          return;
-        }
-        unlisteners.push(u2);
-
-        const u3 = await listenEvent('dictation:error', (ev) => {
-          if (!active) return;
-          setRecording(false);
-          setPartialText('');
-          setErrorMsg(ev.message);
-        });
-        if (!active) {
-          u3();
-          return;
-        }
-        unlisteners.push(u3);
-      } catch {
-        // Ignore subscription error
-      }
-    };
-
-    void bind();
-
-    return () => {
-      active = false;
-      for (const fn of unlisteners) fn();
-    };
+  // Keep the last editable draft in memory until a non-empty final result arrives.
+  const beforeRecording = useRef<{
+    sourceText: string;
+    translatedBase: string;
+    detectedLang: string | null;
+    elapsedMs: number;
+  } | null>(null);
+  const restoreDraft = useCallback((saved = beforeRecording.current) => {
+    if (!saved) return;
+    beforeRecording.current = null;
+    setSourceText(saved.sourceText);
+    setTranslatedBase(saved.translatedBase);
+    setDetectedLang(saved.detectedLang);
+    setElapsedMs(saved.elapsedMs);
+    setPartialText('');
+    setRecording(false);
   }, []);
 
   useEffect(() => {
-    if (!recording) return;
-    lastStartedRef.current = Date.now() - elapsedMs;
-    const id = window.setInterval(() => {
-      setElapsedMs(Date.now() - lastStartedRef.current);
-    }, 220);
-    return () => window.clearInterval(id);
-  }, [recording]);
+    setLang(settings.dictation_lang || 'auto');
+  }, [settings.dictation_lang]);
+
+  useEffect(() => {
+    if (!pending && !recording && initialText?.trim()) {
+      setSourceText(initialText);
+      setPartialText('');
+      setTranslatedBase('');
+      setDetectedLang(null);
+      setElapsedMs(0);
+      onInitialTextConsumed?.();
+    }
+  }, [initialText, onInitialTextConsumed, pending, recording]);
+
+  useEffect(() => {
+    let active = true;
+
+    const unbind = bindEvents(
+      listenEvent('dictation:state', (ev) => {
+        if (!active) return;
+        if (ev.mode === 'quick') {
+          setQuickRecording(ev.recording);
+          return;
+        }
+        if (ev.mode !== 'studio' || !beforeRecording.current) return;
+        if (!ev.recording && ev.elapsed_ms === 0) {
+          restoreDraft();
+          return;
+        }
+        // Native studio starts and finishes through the IPC promises below.
+        // Preview sessions can also finish on their own.
+        if (IS_TAURI_RUNTIME) return;
+        if (!ev.recording) beforeRecording.current = null;
+        setRecording(ev.recording);
+        setElapsedMs(ev.elapsed_ms);
+        if (ev.detected_lang) setDetectedLang(ev.detected_lang);
+      }),
+      listenEvent('dictation:transcript', (ev) => {
+        if (!active || !beforeRecording.current || ev.mode !== 'studio') return;
+        const combined = [ev.committed, ev.partial].filter(Boolean).join(' ').trim();
+        // Live translation can lag behind ASR. Never rewind the source to its older snapshot.
+        if (!IS_TAURI_RUNTIME || ev.partial || ev.translated === null) {
+          setSourceText(ev.committed || '');
+          setPartialText(ev.partial || '');
+        }
+        if (ev.translated !== null) {
+          setTranslatedBase(ev.translated);
+        } else if (!combined) {
+          setTranslatedBase('');
+        }
+        if (ev.detected_lang) setDetectedLang(ev.detected_lang);
+      }),
+      listenEvent('dictation:error', (ev) => {
+        if (!active) return;
+        setQuickRecording(false);
+        setErrorMsg(ev.message);
+      }),
+    );
+
+    return () => {
+      active = false;
+      unbind();
+    };
+  }, [restoreDraft]);
+
+  useEffect(() => {
+    if (!recording || !visible) return;
+    let timer: number | undefined;
+    const tick = () => setElapsedMs(Date.now() - lastStartedRef.current);
+    const syncTimer = () => {
+      window.clearInterval(timer);
+      if (document.hidden) return;
+      tick();
+      timer = window.setInterval(tick, 220);
+    };
+    document.addEventListener('visibilitychange', syncTimer);
+    syncTimer();
+    return () => {
+      document.removeEventListener('visibilitychange', syncTimer);
+      window.clearInterval(timer);
+    };
+  }, [recording, visible]);
 
   const combinedSource = useMemo(() => {
     return [sourceText.trim(), partialText.trim()].filter(Boolean).join(' ').trim();
@@ -172,26 +197,44 @@ export default function PromptStudio({
   }, [combinedSource]);
 
   const handleToggleDictation = async () => {
+    if (pending || quickRecording) return;
+    setPending(true);
     setErrorMsg(null);
     if (recording) {
+      // Stop returns the authoritative result. Ignore duplicate final events and
+      // any in-flight partial events once the stop command has been issued.
+      const saved = beforeRecording.current;
+      beforeRecording.current = null;
       playEarcon('stop', settings.sound_cues);
       try {
         const res = await stopDictation();
         setRecording(false);
+        if (!res.text.trim()) {
+          restoreDraft(saved);
+          onToast(t('Речь не распознана. Текст сохранён без изменений'));
+          return;
+        }
         setSourceText(res.text);
         setPartialText('');
-        if (res.translated_text !== null) {
-          setTranslatedBase(res.translated_text);
-        }
-        if (res.detected_lang) setDetectedLang(res.detected_lang);
-        onToast('Второй проход завершён • пунктуация расставлена');
+        setTranslatedBase(res.translated_text ?? '');
+        setDetectedLang(res.detected_lang || null);
+        setElapsedMs(res.duration_ms);
+        onToast(t('Второй проход завершён • пунктуация расставлена'));
       } catch (err) {
-        setRecording(false);
-        setErrorMsg(extractErrorMessage(err, 'Не удалось остановить диктовку'));
+        restoreDraft(saved);
+        setErrorMsg(extractErrorMessage(err, t('Не удалось остановить диктовку')));
+      } finally {
+        setPending(false);
       }
       return;
     }
 
+    beforeRecording.current = { sourceText, translatedBase, detectedLang, elapsedMs };
+    setSourceText('');
+    setTranslatedBase('');
+    setPartialText('');
+    setDetectedLang(null);
+    setElapsedMs(0);
     try {
       await startDictation({
         lang,
@@ -199,15 +242,15 @@ export default function PromptStudio({
         mode: 'studio',
         preset,
       });
-      playEarcon('start', settings.sound_cues);
-      setPartialText('');
-      setSourceText('');
-      if (translateToEn) setTranslatedBase('');
-      setElapsedMs(0);
+      if (!beforeRecording.current) return;
+      lastStartedRef.current = Date.now();
       setRecording(true);
+      playEarcon('start', settings.sound_cues);
     } catch (err) {
-      setRecording(false);
-      setErrorMsg(extractErrorMessage(err, 'Не удалось запустить диктовку'));
+      restoreDraft();
+      setErrorMsg(extractErrorMessage(err, t('Не удалось запустить диктовку')));
+    } finally {
+      setPending(false);
     }
   };
 
@@ -237,10 +280,10 @@ export default function PromptStudio({
     if (!out) return false;
     try {
       await copyText(out);
-      onToast('Промпт скопирован в буфер');
+      onToast(t('Промпт скопирован в буфер'));
       return true;
     } catch {
-      onToast('Не удалось скопировать текст');
+      onToast(t('Не удалось скопировать текст'));
       return false;
     }
   };
@@ -250,34 +293,36 @@ export default function PromptStudio({
     if (!out) return;
     try {
       await pasteResult(out);
-      onToast('Вставлено в активное окно (Ctrl+V + восстановление буфера)');
-    } catch {
-      onToast('Не удалось вставить результат');
+      onToast(t('Команда вставки отправлена'));
+    } catch (err) {
+      onToast(extractErrorMessage(err, t('Не удалось вставить результат')));
     }
   };
 
-  const hotkeyLabel = settings.hotkeys.quick_dictate.replace(/\+/g, ' + ');
+  const hotkeyLabel = hotkeyStatuses.find(s => s.action === 'quick_dictate' && s.registered)?.shortcut;
   const activeVocabCount = settings.vocab_enabled ? settings.custom_vocab.length : 0;
 
+  if (!visible) return null;
+
   return (
-    <section className="tab-panel" aria-label="Промпт-студия">
+    <section className="tab-panel studio-view" aria-label={t('Студия диктовки')}>
       <div className="panel-header">
         <div>
-          <h1 className="panel-title">Промпт-студия</h1>
+          <h1 className="panel-title">{t('Студия диктовки')}</h1>
           <p className="panel-sub">
-            Голосовая диктовка промпта с личным словарём и живым переводом RU → EN прямо во время речи
+            {t('Диктуйте, редактируйте и вставляйте текст в любое окно.')}
           </p>
         </div>
         <div className="chip-row">
           {activeVocabCount > 0 && (
-            <span className="badge ok" title="Личный словарь активен (Context Biasing)">
-              {`Словарь: ${activeVocabCount}`}
+            <span className="badge ok" title={t('Личный словарь активен (Context Biasing)')}>
+              {t('Словарь · {n}', { n: activeVocabCount })}
             </span>
           )}
           {detectedLang && (
-            <span className="badge mono">{`Язык: ${detectedLang.toUpperCase()}`}</span>
+            <span className="badge mono">{t('Язык: {lang}', { lang: detectedLang.toUpperCase() })}</span>
           )}
-          <span className="kbd">{hotkeyLabel}</span>
+          {hotkeyLabel && <span className="kbd assigned-shortcut" title={hotkeyLabel}>{formatShortcut(hotkeyLabel)}</span>}
         </div>
       </div>
 
@@ -285,14 +330,13 @@ export default function PromptStudio({
         <div className="inline-alert err" role="alert">
           <span>{errorMsg}</span>
           <button type="button" className="btn btn-xs" onClick={() => setErrorMsg(null)}>
-            Закрыть
+            {t('Закрыть')}
           </button>
         </div>
       )}
 
       {/* Centerpiece Voice Spectrum Stage */}
       <div
-        ref={stageRef}
         className={`voice-stage${recording ? ' recording' : ''}`}
       >
         <div className="voice-stage-top">
@@ -301,20 +345,30 @@ export default function PromptStudio({
               type="button"
               className={`btn btn-rec${recording ? ' recording' : ''}`}
               aria-pressed={recording}
+              disabled={pending || quickRecording}
               onClick={() => void handleToggleDictation()}
             >
               {recording ? <StopSquareIcon size={13} /> : <MicIcon size={15} />}
-              <span>{recording ? 'Остановить диктовку' : 'Начать диктовку'}</span>
+              <span>{recording ? t('Остановить') : t('Начать диктовку')}</span>
             </button>
 
             <div className="voice-stage-visualizer">
+              {!recording && (
+                <svg className="idle-wave" viewBox="0 0 320 48" preserveAspectRatio="none" aria-hidden="true">
+                  {Array.from({ length: 80 }, (_, i) => {
+                    const x = i / 80;
+                    const peak = (at: number, width: number) => Math.exp(-(((x - at) / width) ** 2));
+                    const h = 1.4 + (6 * peak(.16,.06) + 19 * peak(.35,.085) + 11 * peak(.55,.055) + 15 * peak(.73,.07) + 5 * peak(.89,.035)) * (.34 + .66 * Math.abs(Math.sin(i * 3.74)));
+                    return <rect key={i} x={i * 4} y={24-h} width="2.4" height={h*2} rx="1.2" />;
+                  })}
+                </svg>
+              )}
               <VoiceSpectrumCanvas
                 active={recording}
                 level={recording ? audioLevel : 0}
                 bands={recording ? audioBands : null}
                 variant="studio"
                 palette="voice"
-                auraTargetRef={stageRef}
               />
               <span className="tabular mono" style={{ color: recording ? 'var(--rec)' : 'var(--text-muted)' }}>
                 {formatDurationClock(elapsedMs)}
@@ -322,29 +376,43 @@ export default function PromptStudio({
             </div>
           </div>
 
+          </div>
           <div className="studio-toolbar-group">
-            <select
-              className="select"
-              aria-label="Язык диктовки"
+            <TinySelect
+              label={t('Язык диктовки')}
+              disabled={recording || pending}
               value={lang}
-              onChange={(e) => setLang(e.target.value)}
-            >
-              {DICTATION_LANGUAGES.map((opt) => (
-                <option key={opt.code} value={opt.code}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+              onChange={(next) => setLang(next)}
+              options={DICTATION_LANGUAGES}
+            />
 
             <button
               type="button"
               className={`toggle-pill${translateToEn ? ' active' : ''}`}
               aria-pressed={translateToEn}
+              disabled={pending}
               onClick={handleToggleTranslateLive}
             >
-              <span>Живой RU → EN</span>
+              <span>{t('Перевод на EN')}</span>
             </button>
-          </div>
+            <SegmentedControl<DictationMode>
+              ariaLabel={t('Режим клавиши диктовки')}
+              size="sm"
+              value={settings.dictation_mode}
+              onChange={handleSetDictationMode}
+              options={[
+                {
+                  value: 'toggle',
+                  label: t('По нажатию'),
+                  title: t('Нажали хоткей — говорите — нажали снова или Enter'),
+                },
+                {
+                  value: 'hold',
+                  label: t('Удержание'),
+                  title: t('Запись идёт, пока зажата горячая клавиша'),
+                },
+              ]}
+            />
         </div>
 
         {(recording || partialText) && (
@@ -352,7 +420,7 @@ export default function PromptStudio({
             <LiveTranscriptText
               committed={sourceText}
               partial={partialText}
-              placeholder="Говорите естественно — слова проявляются на лету…"
+              placeholder={t('Говорите естественно — слова проявляются на лету…')}
               active={recording}
             />
           </div>
@@ -361,41 +429,23 @@ export default function PromptStudio({
 
       {/* Tactile Sliding Segmented Controls */}
       <div className="studio-toolbar">
+        <span className="format-label">{t('Формат текста')}</span>
         <SegmentedControl<PromptPreset>
-          ariaLabel="Формат промпта"
+          ariaLabel={t('Формат промпта')}
           size="sm"
           value={preset}
           onChange={setPreset}
           options={[
-            { value: 'raw', label: 'Как есть' },
+            { value: 'raw', label: t('Как есть') },
             {
               value: 'agent',
-              label: 'Для ИИ-агента',
+              label: t('Для ИИ'),
               icon: <SparklesIcon size={12.5} />,
             },
             {
               value: 'short',
-              label: 'Кратко',
-              title: 'Очищает разговорные слова-паразиты без потери смысла',
-            },
-          ]}
-        />
-
-        <SegmentedControl<DictationMode>
-          ariaLabel="Режим клавиши диктовки"
-          size="sm"
-          value={settings.dictation_mode}
-          onChange={handleSetDictationMode}
-          options={[
-            {
-              value: 'toggle',
-              label: 'По нажатию',
-              title: 'Нажали хоткей — говорите — нажали снова или Enter',
-            },
-            {
-              value: 'hold',
-              label: 'Push-to-Talk',
-              title: 'Запись идёт, пока зажата горячая клавиша',
+              label: t('Кратко'),
+              title: t('Очищает разговорные слова-паразиты без потери смысла'),
             },
           ]}
         />
@@ -404,17 +454,20 @@ export default function PromptStudio({
       <div className={`studio-panes${translateToEn ? ' split' : ''}`}>
         <div className="pane-box">
           <div className="pane-label">
-            <span>Диктовка (оригинал)</span>
-            <span className="tabular">{pluralRu(wordCount, 'слово', 'слова', 'слов')}</span>
+            <span>{t('Исходный текст')}</span>
+
           </div>
           <textarea
             className="textarea"
-            aria-label="Текст диктовки"
-            placeholder="Нажмите «Начать диктовку» или печатайте здесь…"
+            aria-label={t('Текст диктовки')}
+            placeholder={t('Нажмите «Начать диктовку» или печатайте здесь…')}
             value={sourceText}
+            readOnly={recording || pending}
             onChange={(e) => {
               setSourceText(e.target.value);
               setPartialText('');
+              setTranslatedBase('');
+              setDetectedLang(null);
             }}
           />
         </div>
@@ -422,9 +475,9 @@ export default function PromptStudio({
         {translateToEn && (
           <div className="pane-box">
             <div className="pane-label">
-              <span>Живой перевод для ИИ (EN)</span>
+              <span>{t('Перевод')}</span>
               <span className="mono" style={{ color: 'var(--accent)', fontSize: 11 }}>
-                tinytranslate
+                EN
               </span>
             </div>
             <div
@@ -440,7 +493,7 @@ export default function PromptStudio({
                 </>
               ) : (
                 <span style={{ color: 'var(--text-muted)' }}>
-                  Английский перевод обновляется по предложениям прямо по ходу речи…
+                  {t('Английский перевод обновляется по предложениям прямо по ходу речи…')}
                 </span>
               )}
             </div>
@@ -452,7 +505,7 @@ export default function PromptStudio({
         <div className="pane-box">
           <div className="pane-label">
             <span>
-              {`Готовый формат (${preset === 'agent' ? 'Для ИИ-агента' : 'Кратко'})`}
+              {t('Готовый формат ({preset})', { preset: preset === 'agent' ? t('Для ИИ') : t('Кратко') })}
             </span>
           </div>
           <div className="tr-output" tabIndex={0} style={{ minHeight: 72, whiteSpace: 'pre-wrap' }}>
@@ -469,7 +522,7 @@ export default function PromptStudio({
         </span>
         <div className="footer-actions">
           <TactileCopyButton
-            label="Копировать"
+            label={t('Копировать')}
             disabled={!getActiveOutput()}
             onCopy={handleCopy}
           />
@@ -480,7 +533,7 @@ export default function PromptStudio({
             disabled={!getActiveOutput()}
           >
             <PasteArrowIcon size={14} />
-            <span>Вставить в окно</span>
+            <span>{t('Вставить в окно')}</span>
           </button>
         </div>
       </div>

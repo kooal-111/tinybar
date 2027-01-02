@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - ci/tinybar-native-020
   pull_request:
     branches:
       - main
@@ -39,6 +40,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Check locale resolution and UI translations
+        run: node --test tests/locale.test.mjs
+
       - name: Build frontend
         run: npm run build
 
@@ -46,16 +50,21 @@ jobs:
         run: npm audit --audit-level=high
 
   rust-tests:
-    name: "Rust Tests (${{ matrix.os }})"
+    name: "Native tests (${{ matrix.os }}, ${{ matrix.host }})"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - windows-latest
-          - macos-latest
-          - ubuntu-22.04
+        include:
+          - os: windows-latest
+            host: x86_64-pc-windows-msvc
+          - os: macos-26
+            host: aarch64-apple-darwin
+          - os: macos-26-intel
+            host: x86_64-apple-darwin
+          - os: ubuntu-22.04
+            host: x86_64-unknown-linux-gnu
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -67,13 +76,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev \
+            libwayland-dev \
             librsvg2-dev \
             patchelf \
             xdg-utils \
             libasound2-dev \
             libgtk-3-dev \
-            libssl-dev
+            libssl-dev \
+            xvfb xauth xclip xdotool weston dbus-daemon \
+            tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -89,12 +102,128 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - name: Verify the native compiler architecture
+        shell: bash
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          rustc -vV | tr -d '\r' | tee "$RUNNER_TEMP/rust-version.txt"
+          grep -Fx "host: $EXPECTED_HOST" "$RUNNER_TEMP/rust-version.txt"
 
       - name: Cache Cargo dependencies and target artifacts
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: './src-tauri -> target'
 
-      - name: Run Rust library tests
+      - name: Lint all Rust targets
         working-directory: src-tauri
-        run: cargo test --lib
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run native Rust tests
+        if: runner.os != 'Linux'
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Recognize text with WinRT, Vision or Tesseract
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            probe=(--lib -- --ignored --exact ocr::tests::real_windows_ocr_recognizes_rendered_text)
+          else
+            probe=(--test native_ocr -- --ignored --exact recognize_rendered_caption)
+          fi
+          cargo test --locked "${probe[@]}" --nocapture | tee "$RUNNER_TEMP/ocr.log"
+          # A misspelled or cfg-excluded test filter exits successfully with zero tests.
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/ocr.log"
+
+      - name: Build native application with embedded frontend
+        working-directory: src-tauri
+        run: cargo build --locked --features tauri/custom-protocol
+
+      - name: Bundle NSIS on a disposable Windows runner
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          $config = Join-Path $env:RUNNER_TEMP 'tinybar-ci-nsis.json'
+          Set-Content -LiteralPath $config -Encoding ascii -Value '{"bundle":{"createUpdaterArtifacts":false}}'
+          npx tauri bundle --debug --bundles nsis --config $config
+
+      - name: Exercise the NSIS installer and uninstaller
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        working-directory: src-tauri
+        env:
+          TINYBAR_INSTALLER_RUNNER: ${{ runner.environment }}
+        run: python tests/windows_installer.py
+
+      - name: Build isolated native React and IPC probe
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --features ci-smoke
+          # Later integration tests may replace the default binary with the dev-server build.
+          ext=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then ext=".exe"; fi
+          cp "target/debug/tinybar$ext" "target/debug/tinybar-ci-smoke$ext"
+
+      - name: Verify native React and IPC on Windows and macOS
+        if: runner.os != 'Linux'
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python tests/native_window.py
+          else
+            python3 tests/native_window.py
+          fi
+
+      - name: Run Rust tests under X11 and Wayland
+        if: runner.os == 'Linux'
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset WAYLAND_DISPLAY DISPLAY
+          XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 xvfb-run -a cargo test --locked
+          XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 TINYBAR_XVFB_TEST=1 xvfb-run -a \
+            cargo test --locked --lib -- --ignored --exact commands::tests::x11_copy_survives_command_return \
+            | tee "$RUNNER_TEMP/x11-copy.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/x11-copy.log"
+          XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 TINYBAR_XVFB_TEST=1 xvfb-run -a dbus-run-session -- \
+            python3 tests/native_window.py
+
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR=$(mktemp -d "$RUNNER_TEMP/tinybar-wayland.XXXXXX")
+          weston --backend=headless-backend.so --socket=wayland-ci --idle-time=0 &
+          weston_pid=$!
+          trap 'kill "$weston_pid" 2>/dev/null || true; wait "$weston_pid" || true' EXIT
+          export XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-ci GDK_BACKEND=wayland
+          for _ in {1..100}; do
+            kill -0 "$weston_pid"
+            if [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then break; fi
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+          cargo test --locked
+          # No service directories: D-Bus cannot auto-start a desktop portal here.
+          cat >"$XDG_RUNTIME_DIR/no-portal.conf" <<XML
+          <busconfig>
+            <type>session</type>
+            <listen>unix:tmpdir=$XDG_RUNTIME_DIR</listen>
+            <policy context="default">
+              <allow send_destination="*"/>
+              <allow receive_sender="*"/>
+            </policy>
+          </busconfig>
+          XML
+          TINYBAR_NO_PORTAL_TEST=1 dbus-run-session --config-file="$XDG_RUNTIME_DIR/no-portal.conf" -- \
+            cargo test --locked --lib wayland_missing_portal -- --ignored --nocapture \
+            | tee "$RUNNER_TEMP/wayland-portal.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/wayland-portal.log"
+          dbus-run-session -- python3 tests/native_window.py

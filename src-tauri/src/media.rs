@@ -30,6 +30,8 @@ use crate::audio::{downmix_to_mono_f32, DcBlocker, SincResampler, TARGET_SAMPLE_
 const LID_OPENING_SAMPLES: usize = 64_000; // 4.0 s opening window for Auto-LID
 const TRANSCRIPTION_PUSH_CHUNK: usize = 32_000; // 2.0 s per push into tinyasr::Transcription
 const MAX_MEDIA_SAMPLES_16K: usize = 16_000 * 60 * 180; // 3 hours safety cap at 16 kHz
+const TOO_LONG: &str = "Аудиофайл превышает максимальную длительность (3 часа).";
+const CANCELLED: &str = "Расшифровка файла отменена.";
 
 /// Timestamped sentence/segment emitted by file transcription.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +79,9 @@ pub fn decode_media_to_16k_mono(
         return Err(format!("Файл не найден: {}", path.display()));
     }
 
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err(CANCELLED.to_string());
+    }
     match decode_with_symphonia(path, cancel_flag, &on_progress) {
         Ok((samples, codec_label)) if !samples.is_empty() => Ok((samples, codec_label)),
         Ok(_) => {
@@ -84,15 +89,15 @@ pub fn decode_media_to_16k_mono(
             decode_with_ffmpeg(path, cancel_flag, &on_progress)
         }
         Err(sym_err) => {
-            if sym_err == "cancelled" {
-                return Err("Расшифровка файла отменена.".to_string());
+            if sym_err == CANCELLED || sym_err == TOO_LONG {
+                return Err(sym_err);
             }
             info!(path = %path.display(), error = %sym_err, "symphonia decode unsupported; trying ffmpeg fallback");
             match decode_with_ffmpeg(path, cancel_flag, &on_progress) {
                 Ok(ok) => Ok(ok),
                 Err(ff_err) => {
-                    if ff_err == "cancelled" {
-                        return Err("Расшифровка файла отменена.".to_string());
+                    if ff_err == CANCELLED || ff_err == TOO_LONG {
+                        return Err(ff_err);
                     }
                     Err(format!(
                         "Не удалось декодировать медиафайл ({sym_err}; резервный декодер ffmpeg: {ff_err})."
@@ -155,7 +160,7 @@ fn decode_with_symphonia(
 
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
-            return Err("cancelled".to_string());
+            return Err(CANCELLED.to_string());
         }
 
         let packet = match format.next_packet() {
@@ -170,10 +175,7 @@ fn decode_with_symphonia(
                 decoder.reset();
                 continue;
             }
-            Err(err) => {
-                warn!("symphonia packet read stopped early: {err}");
-                break;
-            }
+            Err(err) => return Err(format!("ошибка чтения аудиопотока: {err}")),
         };
 
         if packet.track_id != track_id {
@@ -216,16 +218,17 @@ fn decode_with_symphonia(
 
         let need_new = resampler.as_ref().is_none_or(|(r, _)| *r != rate);
         if need_new {
+            if let Some((_, previous)) = resampler.take() {
+                let mut tail = previous.finish();
+                dc_blocker.process_in_place(&mut tail);
+                append_pcm(&mut out_16k, &tail)?;
+            }
             resampler = Some((rate, SincResampler::new(rate, TARGET_SAMPLE_RATE)));
         }
         if let Some((_, ref mut rs)) = resampler {
             let mut chunk_16k = rs.process(&mono);
             dc_blocker.process_in_place(&mut chunk_16k);
-            out_16k.extend_from_slice(&chunk_16k);
-        }
-
-        if out_16k.len() > MAX_MEDIA_SAMPLES_16K {
-            return Err("Аудиофайл превышает максимальную длительность (3 часа).".to_string());
+            append_pcm(&mut out_16k, &chunk_16k)?;
         }
 
         if packets_count % 64 == 0 {
@@ -236,6 +239,11 @@ fn decode_with_symphonia(
         }
     }
 
+    if let Some((_, last)) = resampler {
+        let mut tail = last.finish();
+        dc_blocker.process_in_place(&mut tail);
+        append_pcm(&mut out_16k, &tail)?;
+    }
     on_progress(100.0);
     let ext = path
         .extension()
@@ -251,16 +259,37 @@ fn decode_with_symphonia(
     Ok((out_16k, label))
 }
 
+fn append_pcm(out: &mut Vec<f32>, chunk: &[f32]) -> Result<(), String> {
+    if chunk.len() > MAX_MEDIA_SAMPLES_16K.saturating_sub(out.len()) {
+        return Err(TOO_LONG.to_string());
+    }
+    out.extend_from_slice(chunk);
+    Ok(())
+}
+
 fn decode_with_ffmpeg(
     path: &Path,
     cancel_flag: &AtomicBool,
     on_progress: &impl Fn(f64),
 ) -> Result<(Vec<f32>, String), String> {
-    let mut cmd = Command::new("ffmpeg");
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err(CANCELLED.to_string());
+    }
+    // Finder launches usually lack Homebrew's bin directory in PATH.
+    #[cfg(target_os = "macos")]
+    let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .unwrap_or("ffmpeg");
+    #[cfg(not(target_os = "macos"))]
+    let ffmpeg = "ffmpeg";
+    let mut cmd = Command::new(ffmpeg);
     cmd.args([
         "-v",
         "error",
         "-nostdin",
+        "-protocol_whitelist",
+        "file",
         "-i",
     ])
     .arg(path)
@@ -278,13 +307,65 @@ fn decode_with_ffmpeg(
 
     let mut child = cmd
         .spawn()
-        .map_err(|_| "системный ffmpeg не установлен или недоступен".to_string())?;
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                "Установите FFmpeg и добавьте его в PATH или откройте файл WAV.".to_string()
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                "Система запретила запуск FFmpeg. Проверьте права на выполнение.".to_string()
+            }
+            _ => format!("Не удалось запустить FFmpeg: {err}"),
+        })?;
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "не удалось открыть поток stdout ffmpeg".to_string())?;
+    // A stalled decoder can block read() indefinitely. Keep cancellation and
+    // process ownership on this thread, even while the PCM reader is blocked.
+    let result = std::thread::scope(|scope| {
+        let result = (|| -> Result<Vec<f32>, String> {
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "не удалось открыть поток stdout ffmpeg".to_string())?;
+            let reader = std::thread::Builder::new()
+                .name("tinybar-ffmpeg-reader".to_string())
+                .spawn_scoped(scope, move || read_pcm(stdout, cancel_flag))
+                .map_err(|e| format!("ошибка запуска чтения ffmpeg: {e}"))?;
+            let poll = std::time::Duration::from_millis(50);
+            while !reader.is_finished() {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(CANCELLED.to_string());
+                }
+                std::thread::sleep(poll);
+            }
+            let samples = reader
+                .join()
+                .map_err(|_| "сбой чтения ffmpeg".to_string())??;
+            loop {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(CANCELLED.to_string());
+                }
+                if let Some(status) = child
+                    .try_wait()
+                    .map_err(|e| format!("ошибка завершения ffmpeg: {e}"))?
+                {
+                    if !status.success() || samples.is_empty() {
+                        return Err("ffmpeg завершился с ошибкой при чтении файла".to_string());
+                    }
+                    return Ok(samples);
+                }
+                std::thread::sleep(poll);
+            }
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    })?;
+    on_progress(100.0);
+    Ok((result, "FFmpeg (16 kHz PCM)".to_string()))
+}
 
+fn read_pcm(mut stdout: impl Read, cancel_flag: &AtomicBool) -> Result<Vec<f32>, String> {
     let mut out_16k: Vec<f32> = Vec::new();
     let mut raw_buf = vec![0u8; 64 * 1024];
     let mut leftover = [0u8; 4];
@@ -293,9 +374,7 @@ fn decode_with_ffmpeg(
 
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("cancelled".to_string());
+            return Err(CANCELLED.to_string());
         }
 
         let n = stdout
@@ -329,24 +408,13 @@ fn decode_with_ffmpeg(
             })
             .collect();
         dc_blocker.process_in_place(&mut chunk);
-        out_16k.extend_from_slice(&chunk);
-
-        if out_16k.len() > MAX_MEDIA_SAMPLES_16K {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Аудиофайл превышает максимальную длительность (3 часа).".to_string());
-        }
+        append_pcm(&mut out_16k, &chunk)?;
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| format!("ошибка завершения ffmpeg: {e}"))?;
-    if !status.success() && out_16k.is_empty() {
-        return Err("ffmpeg завершился с ошибкой при чтении файла".to_string());
+    if leftover_len != 0 {
+        return Err("Неполный отсчёт PCM в потоке ffmpeg.".to_string());
     }
-
-    on_progress(100.0);
-    Ok((out_16k, "FFmpeg (16 kHz PCM)".to_string()))
+    Ok(out_16k)
 }
 
 /// Runs offline chunked `tinyasr::Transcription` over decoded 16 kHz mono samples,
@@ -384,12 +452,8 @@ pub fn transcribe_samples_16k(
     let chosen_lang = if auto_mode {
         let probe_end = samples_16k.len().min(LID_OPENING_SAMPLES * 2);
         let probe_slice = &samples_16k[..probe_end];
-        let voiced = lid.and_then(|m| m.speech(probe_slice));
-        let detect_slice = voiced
-            .as_deref()
-            .filter(|v| v.len() >= 8_000)
-            .unwrap_or(probe_slice);
-        resolve_auto_language(lid.map(|a| a.as_ref()), detect_slice, &candidates, default_fallback)
+        // TinyLID already runs Silero VAD on the original samples.
+        resolve_auto_language(lid.map(|a| a.as_ref()), probe_slice, &candidates, default_fallback)
     } else {
         pick_fallback_lang(&candidates, req)
     };
@@ -415,7 +479,7 @@ pub fn transcribe_samples_16k(
         tr.push(chunk);
         pushed += chunk.len();
 
-        while let Some(piece) = tr.next() {
+        for piece in tr.by_ref() {
             append_piece(&piece, &mut all_words, &mut segments);
         }
 
@@ -428,7 +492,7 @@ pub fn transcribe_samples_16k(
     }
 
     tr.finish();
-    while let Some(piece) = tr.next() {
+    for piece in tr {
         if cancel_flag.load(Ordering::Relaxed) {
             return Err("Расшифровка файла отменена.".to_string());
         }
@@ -566,10 +630,20 @@ mod tests {
     }
 
     #[test]
+    fn pcm_stream_rejects_truncation_and_honours_cancellation() {
+        let pcm = 0.5f32.to_le_bytes();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(read_pcm(&pcm[..], &cancel).unwrap(), vec![0.5]);
+        assert!(read_pcm(&pcm[..3], &cancel).is_err());
+        cancel.store(true, Ordering::Release);
+        assert_eq!(read_pcm(&pcm[..], &cancel).unwrap_err(), CANCELLED);
+    }
+
+    #[test]
     fn pure_rust_symphonia_decodes_and_resamples_stereo_48k_wav_to_16k_mono() {
         let wav_path =
             std::env::temp_dir().join(format!("tinybar_media_test_{}.wav", Uuid::new_v4()));
-        // 1.0 second at 48 kHz stereo -> ~16,000 samples mono at 16 kHz
+        // 1.0 second at 48 kHz stereo -> 16,000 samples mono at 16 kHz
         write_synthetic_wav_48k_stereo(&wav_path, 48_000);
 
         let cancel = AtomicBool::new(false);
@@ -578,11 +652,7 @@ mod tests {
 
         let _ = std::fs::remove_file(&wav_path);
         assert!(decoder_name.contains("Symphonia"));
-        assert!(
-            (15_800..=16_200).contains(&samples.len()),
-            "expected ~16000 resampled samples, got {}",
-            samples.len()
-        );
+        assert_eq!(samples.len(), 16_000);
         let peak = samples.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
         assert!(peak > 0.2, "expected audible sine energy, peak={peak}");
     }

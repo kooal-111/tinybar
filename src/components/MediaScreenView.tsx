@@ -1,10 +1,14 @@
+import TinySelect from './ui/TinySelect';
+import { t, locale } from '../lib/i18n';
+import type { HotkeyStatus } from '../types';
+import { formatShortcut } from '../lib/hotkeyError';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   cancelMediaTranscription,
   copyText,
   exportTranscriptFile,
   extractErrorMessage,
-  isSupportedMediaPath,
+  bindEvents,
   listenEvent,
   listLoopbackDevices,
   pickMediaFile,
@@ -38,6 +42,8 @@ import SegmentedControl from './ui/SegmentedControl';
 import TactileCopyButton from './ui/TactileCopyButton';
 
 interface MediaScreenViewProps {
+  visible: boolean;
+  hotkeyStatuses: HotkeyStatus[];
   settings: AppSettings;
   droppedFilePath?: string | null;
   onDroppedFileConsumed?: () => void;
@@ -57,24 +63,30 @@ function buildSrtFromSegments(segments: TranscriptSegment[]): string {
     .join('\n');
 }
 
-function stageLabelRu(stage: MediaProgressEvent['stage']): string {
+function formatSpeed(speed: number): string {
+  return speed.toLocaleString(locale(), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+}
+
+function stageLabel(stage: MediaProgressEvent['stage']): string {
   switch (stage) {
     case 'decoding':
-      return 'Декодирование аудиодорожки (Symphonia / Opus)…';
+      return t('Декодирование аудиодорожки (Symphonia / Opus)…');
     case 'transcribing':
-      return 'Распознавание речи и расстановка абзацев (tinyasr)…';
+      return t('Распознавание речи и расстановка абзацев (tinyasr)…');
     case 'translating':
-      return 'Локальный перевод расшифровки (tinytranslate)…';
+      return t('Локальный перевод расшифровки (tinytranslate)…');
     case 'done':
-      return 'Готово';
+      return t('Готово');
     case 'cancelled':
-      return 'Отменено';
+      return t('Отменено');
     default:
-      return 'Ошибка обработки';
+      return t('Ошибка обработки');
   }
 }
 
 export default function MediaScreenView({
+  visible,
+  hotkeyStatuses,
   settings,
   droppedFilePath,
   onDroppedFileConsumed,
@@ -94,50 +106,54 @@ export default function MediaScreenView({
 
   const [loopbackDevices, setLoopbackDevices] = useState<AudioDeviceInfo[]>([]);
   const [subtitlesActive, setSubtitlesActive] = useState<boolean>(false);
+  const [subtitlesPending, setSubtitlesPending] = useState(false);
+  const lastSubtitleEvent = useRef<boolean | null>(null);
   const [subSrcLang, setSubSrcLang] = useState<string>(settings.subtitles_src_lang || 'en');
   const [subTgtLang, setSubTgtLang] = useState<string>(settings.subtitles_tgt_lang || 'ru');
   const [subDevice, setSubDevice] = useState<string>(settings.loopback_device || '');
 
   useEffect(() => {
+    setAsrLang(settings.dictation_lang || 'auto');
+  }, [settings.dictation_lang]);
+
+  useEffect(() => {
+    if (!visible) return;
     let active = true;
     listLoopbackDevices()
       .then((devs) => {
         if (active) setLoopbackDevices(devs);
       })
       .catch(() => {});
+    return () => { active = false; };
+  }, [visible]);
 
-    const unlisteners: Array<() => void> = [];
-    const bind = async () => {
-      const u1 = await listenEvent('media:progress', (ev) => {
+  useEffect(() => {
+    let active = true;
+    const unbind = bindEvents(
+      listenEvent('media:progress', (ev) => {
         if (!active) return;
         setProgress(ev);
-      });
-      const u2 = await listenEvent('subtitles:state', (ev) => {
+      }),
+      listenEvent('subtitles:state', (ev) => {
         if (!active) return;
+        lastSubtitleEvent.current = ev.active;
         setSubtitlesActive(ev.active);
         if (ev.error) {
           onToast(ev.error);
         }
-      });
-      const list = [u1, u2];
-      if (!active) {
-        for (const fn of list) fn();
-      } else {
-        unlisteners.push(...list);
-      }
-    };
-    void bind();
+      }),
+    );
 
     return () => {
       active = false;
-      for (const fn of unlisteners) fn();
+      unbind();
     };
   }, [onToast]);
 
   const runFileTranscription = useCallback(
     async (filePath: string) => {
       if (busyRef.current) {
-        onToast('Дождитесь завершения текущей расшифровки или нажмите «Отмена»');
+        onToast(t('Дождитесь завершения текущей расшифровки или нажмите «Отмена»'));
         return;
       }
       busyRef.current = true;
@@ -164,13 +180,13 @@ export default function MediaScreenView({
         busyRef.current = false;
         setBusy(false);
         onToast(
-          `Файл расшифрован (${res.speedup_x.toFixed(1).replace('.', ',')}× быстрее реального времени)`
+          t('Файл расшифрован ({speed}× быстрее реального времени)', { speed: formatSpeed(res.speedup_x) })
         );
       } catch (err) {
         busyRef.current = false;
         setBusy(false);
-        const msg = extractErrorMessage(err, 'Ошибка расшифровки файла');
-        if (!msg.toLowerCase().includes('отмен')) {
+        const msg = extractErrorMessage(err, t('Ошибка расшифровки файла'));
+        if (!/отмен|cancelled/i.test(String(err))) {
           setErrorMsg(msg);
         }
       }
@@ -193,42 +209,33 @@ export default function MediaScreenView({
         await runFileTranscription(chosen);
       }
     } catch (err) {
-      setErrorMsg(extractErrorMessage(err, 'Не удалось выбрать файл'));
+      setErrorMsg(extractErrorMessage(err, t('Не удалось выбрать файл')));
     }
-  };
-
-  const handleHtmlDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setDragOver(false);
-    const file = e.dataTransfer.files?.[0];
-    if (!file) return;
-    const candidatePath = (file as File & { path?: string }).path || file.name;
-    if (!isSupportedMediaPath(candidatePath)) {
-      setErrorMsg(
-        'Поддерживаются аудио- и видеофайлы (.ogg, .mp3, .wav, .flac, .m4a, .mp4, .mkv, .webm)'
-      );
-      return;
-    }
-    void runFileTranscription(candidatePath);
   };
 
   const handleStartOcr = async () => {
     try {
       await startOcrCapture();
-      onToast('Выделите область с текстом на экране (Esc — отмена)');
+      onToast(t('Выделите область с текстом на экране (Esc — отмена)'));
     } catch (err) {
-      onToast(extractErrorMessage(err, 'Не удалось запустить OCR экрана'));
+      onToast(extractErrorMessage(err, t('Не удалось запустить OCR экрана')));
     }
   };
 
   const handleToggleSubtitles = async () => {
+    if (subtitlesPending) return;
+    setSubtitlesPending(true);
+    lastSubtitleEvent.current = null;
     if (subtitlesActive) {
       try {
         await stopLiveSubtitles();
+        if (lastSubtitleEvent.current === true) return;
         setSubtitlesActive(false);
-        onToast('Живые субтитры остановлены');
+        onToast(t('Живые субтитры остановлены'));
       } catch {
-        onToast('Не удалось остановить субтитры');
+        onToast(t('Не удалось остановить субтитры'));
+      } finally {
+        setSubtitlesPending(false);
       }
       return;
     }
@@ -251,10 +258,14 @@ export default function MediaScreenView({
         tgt_lang: subTgtLang,
         device_name: subDevice || null,
       });
+      // An error or a stop from another window can arrive before IPC resolves.
+      if (lastSubtitleEvent.current === false) return;
       setSubtitlesActive(true);
-      onToast('Живые субтитры ПК запущены');
+      onToast(t('Живые субтитры ПК запущены'));
     } catch (err) {
-      onToast(extractErrorMessage(err, 'Не удалось запустить субтитры ПК'));
+      onToast(extractErrorMessage(err, t('Не удалось запустить субтитры ПК')));
+    } finally {
+      setSubtitlesPending(false);
     }
   };
 
@@ -271,10 +282,10 @@ export default function MediaScreenView({
         : result.full_text;
     try {
       await copyText(text);
-      onToast('Текст скопирован в буфер');
+      onToast(t('Текст скопирован в буфер'));
       return true;
     } catch {
-      onToast('Не удалось скопировать');
+      onToast(t('Не удалось скопировать'));
       return false;
     }
   };
@@ -283,10 +294,10 @@ export default function MediaScreenView({
     if (!srtContent) return false;
     try {
       await copyText(srtContent);
-      onToast('Субтитры SRT скопированы в буфер');
+      onToast(t('Субтитры SRT скопированы в буфер'));
       return true;
     } catch {
-      onToast('Не удалось скопировать SRT');
+      onToast(t('Не удалось скопировать SRT'));
       return false;
     }
   };
@@ -299,9 +310,9 @@ export default function MediaScreenView({
         : result.full_text;
     try {
       const saved = await exportTranscriptFile(result.file_name, 'txt', text);
-      if (saved) onToast('Файл .txt сохранён');
+      if (saved) onToast(t('Файл .txt сохранён'));
     } catch (e) {
-      onToast(extractErrorMessage(e, 'Не удалось сохранить .txt'));
+      onToast(extractErrorMessage(e, t('Не удалось сохранить .txt')));
     }
   };
 
@@ -309,53 +320,54 @@ export default function MediaScreenView({
     if (!result || !srtContent) return;
     try {
       const saved = await exportTranscriptFile(result.file_name, 'srt', srtContent);
-      if (saved) onToast('Субтитры .srt сохранены');
+      if (saved) onToast(t('Субтитры .srt сохранены'));
     } catch (e) {
-      onToast(extractErrorMessage(e, 'Не удалось сохранить .srt'));
+      onToast(extractErrorMessage(e, t('Не удалось сохранить .srt')));
     }
   };
 
+  const uiLocale = locale();
   const viewOptions = useMemo(() => {
     if (!result) return [];
     const base: Array<{ value: ResultViewMode; label: string }> = [
-      { value: 'text', label: 'Текст' },
-      { value: 'segments', label: `Таймкоды (${result.segments.length})` },
+      { value: 'text', label: t('Текст') },
+      { value: 'segments', label: t('Таймкоды ({n})', { n: result.segments.length }) },
     ];
     if (result.translated_text) {
-      base.push({ value: 'translation', label: 'Перевод' });
+      base.push({ value: 'translation', label: t('Перевод') });
     }
     return base;
-  }, [result]);
+  }, [result, uiLocale]);
+
+  if (!visible) return null;
 
   return (
-    <section className="tab-panel" aria-label="Файлы и экран">
+    <section className="tab-panel" aria-label={t('Медиа и экран')}>
       <div className="panel-header">
         <div>
-          <h1 className="panel-title">Файлы и экран</h1>
-          <p className="panel-sub">
-            Оффлайн-расшифровка аудио и видео Drag & Drop, OCR-перевод экрана и живые субтитры ПК
-          </p>
+          <h1 className="panel-title">{t('Медиа и экран')}</h1>
+          <p className="panel-sub">{t('Расшифровка файлов, перевод с экрана и живые субтитры.')}</p>
         </div>
       </div>
 
       {/* ShareX-style Power Tools */}
       <div className="quick-actions-grid">
-        <section className="power-card" aria-label="OCR-перевод области экрана">
+        <section className="power-card" aria-label={t('Перевод с экрана')}>
           <div className="power-card-top">
             <div className="power-card-title-row">
               <span className="power-icon" aria-hidden="true">
                 <CrosshairOcrIcon size={16} />
               </span>
               <div>
-                <h2 className="power-card-title">OCR-перевод области экрана</h2>
+                <h2 className="power-card-title">{t('Перевод с экрана')}</h2>
                 <p className="power-card-desc">
-                  Системный офлайн-OCR Windows 11 (0 МБ доп. веса) → мгновенный перевод любого участка экрана
+                  {t('Распознавание и перевод текста с выделенного участка экрана')}
                 </p>
               </div>
             </div>
-            <span className="kbd">
-              {settings.hotkeys.ocr_capture.replace(/\+/g, ' + ')}
-            </span>
+            {hotkeyStatuses.filter(s => s.action === 'ocr_capture' && s.registered).map(s => (
+              <span className="kbd assigned-shortcut" title={s.shortcut} key={s.action}>{formatShortcut(s.shortcut)}</span>
+            ))}
           </div>
           <div className="power-card-controls">
             <button
@@ -364,14 +376,14 @@ export default function MediaScreenView({
               onClick={() => void handleStartOcr()}
             >
               <CrosshairOcrIcon size={13.5} />
-              <span>Выделить область на экране</span>
+              <span>{t('Выделить область на экране')}</span>
             </button>
           </div>
         </section>
 
         <section
           className={`power-card${subtitlesActive ? ' active-live' : ''}`}
-          aria-label="Живые субтитры звука ПК"
+          aria-label={t('Живые субтитры')}
         >
           <div className="power-card-top">
             <div className="power-card-title-row">
@@ -379,79 +391,66 @@ export default function MediaScreenView({
                 <SubtitlesCcIcon size={16} />
               </span>
               <div>
-                <h2 className="power-card-title">Живые субтитры звука ПК</h2>
+                <h2 className="power-card-title">{t('Живые субтитры')}</h2>
                 <p className="power-card-desc">
-                  Перевод видео, стримов и созвонов через WASAPI Loopback без виртуальных кабелей
+                  {t('Перевод видео, стримов и созвонов с выбранного источника системного звука')}
                 </p>
               </div>
             </div>
-            <span className="kbd">
-              {settings.hotkeys.live_subtitles.replace(/\+/g, ' + ')}
-            </span>
+            {hotkeyStatuses.filter(s => s.action === 'live_subtitles' && s.registered).map(s => (
+              <span className="kbd assigned-shortcut" title={s.shortcut} key={s.action}>{formatShortcut(s.shortcut)}</span>
+            ))}
           </div>
 
           <div className="power-card-controls">
-            <select
-              className="select"
-              aria-label="Язык речи в системном звуке"
+            <TinySelect
+              label={t('Язык речи в системном звуке')}
               value={subSrcLang}
-              onChange={(e) => setSubSrcLang(e.target.value)}
-            >
-              {DICTATION_LANGUAGES.map((l) => (
-                <option key={l.code} value={l.code}>
-                  {l.short}
-                </option>
-              ))}
-            </select>
+              onChange={(next) => setSubSrcLang(next)}
+              compact
+              options={DICTATION_LANGUAGES}
+            />
             <span aria-hidden="true" style={{ color: 'var(--text-muted)' }}>
               →
             </span>
-            <select
-              className="select"
-              aria-label="Язык перевода субтитров"
+            <TinySelect
+              label={t('Язык перевода субтитров')}
               value={subTgtLang}
-              onChange={(e) => setSubTgtLang(e.target.value)}
-            >
-              {TRANSLATE_LANGUAGES.map((l) => (
-                <option key={l.code} value={l.code}>
-                  {l.short}
-                </option>
-              ))}
-            </select>
-            <select
-              className="select"
+              onChange={(next) => setSubTgtLang(next)}
+              compact
+              options={TRANSLATE_LANGUAGES}
+            />
+            <TinySelect
               style={{ flex: '1 1 160px', minWidth: 0 }}
-              aria-label="Устройство системного звука"
+              label={t('Устройство системного звука')}
               value={subDevice}
-              onChange={(e) => setSubDevice(e.target.value)}
-            >
-              <option value="">Звук ПК по умолчанию</option>
-              {loopbackDevices.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
+              onChange={(next) => setSubDevice(next)}
+              options={[
+                { code: '', label: t('Звук ПК по умолчанию') },
+                ...loopbackDevices.map(d => ({ code: d.name, label: d.name })),
+              ]}
+            />
             <button
               type="button"
               className={`btn btn-sm ${subtitlesActive ? 'btn-rec recording' : 'btn-primary'}`}
               onClick={() => void handleToggleSubtitles()}
+              disabled={subtitlesPending}
             >
-              {subtitlesActive ? 'Остановить' : 'Запустить'}
+              {subtitlesActive ? t('Остановить') : t('Запустить')}
             </button>
           </div>
         </section>
       </div>
 
       {/* Main Card: Drag & Drop Audio / Video File Transcription */}
-      <section className="media-main-card" aria-label="Расшифровка аудио- и видеофайлов">
+      <section className="media-main-card" aria-label={t('Расшифровка аудио- и видеофайлов')}>
         <div className="media-card-header">
           <div style={{ flex: '1 1 320px', minWidth: 0 }}>
             <h2 className="media-card-title">
-              Расшифровка аудио, видео и голосовых Drag & Drop
+              {t('Расшифровка файла')}
             </h2>
             <span className="setting-desc">
-              Встроенный Rust-декодер Symphonia + Opus (50–150× быстрее реального времени, без FFmpeg)
+              {t('Аудио, видео и голосовые сообщения обрабатываются локально.')}
             </span>
           </div>
           <button
@@ -461,46 +460,36 @@ export default function MediaScreenView({
             onClick={() => void handlePickFile()}
           >
             <UploadFileIcon size={14} />
-            <span>Выбрать файл…</span>
+            <span>{t('Выбрать файл…')}</span>
           </button>
         </div>
 
         <div className="media-options-row">
-          <span className="options-label">Язык записи:</span>
-          <select
-            className="select"
-            aria-label="Язык аудиофайла"
+          <span className="options-label">{t('Язык записи:')}</span>
+          <TinySelect
+            label={t('Язык аудиофайла')}
             value={asrLang}
-            onChange={(e) => setAsrLang(e.target.value)}
-          >
-            {DICTATION_LANGUAGES.map((l) => (
-              <option key={l.code} value={l.code}>
-                {l.label}
-              </option>
-            ))}
-          </select>
+            onChange={(next) => setAsrLang(next)}
+            options={DICTATION_LANGUAGES}
+          />
 
-          <span className="options-label">Сразу перевести:</span>
-          <select
-            className="select"
-            aria-label="Перевести расшифровку на язык"
+          <span className="options-label">{t('Сразу перевести:')}</span>
+          <TinySelect
+            label={t('Перевести расшифровку на язык')}
             value={translateTo}
-            onChange={(e) => setTranslateTo(e.target.value)}
-          >
-            <option value="none">Без перевода</option>
-            {TRANSLATE_LANGUAGES.map((l) => (
-              <option key={l.code} value={l.code}>
-                {l.label}
-              </option>
-            ))}
-          </select>
+            onChange={(next) => setTranslateTo(next)}
+            options={[
+              { code: 'none', label: t('Без перевода') },
+              ...TRANSLATE_LANGUAGES,
+            ]}
+          />
         </div>
 
         {errorMsg && (
           <div className="inline-alert err" role="alert">
             <span>{errorMsg}</span>
             <button type="button" className="btn btn-xs" onClick={() => setErrorMsg(null)}>
-              Закрыть
+              {t('Закрыть')}
             </button>
           </div>
         )}
@@ -512,17 +501,17 @@ export default function MediaScreenView({
             setDragOver(true);
           }}
           onDragLeave={() => setDragOver(false)}
-          onDrop={handleHtmlDrop}
+          onDrop={() => setDragOver(false)}
         >
           <span className="dropzone-icon-ring" aria-hidden="true">
             <UploadFileIcon size={20} />
           </span>
           <div className="dropzone-title">
             {busy
-              ? `${progress?.file_name || 'Файл'} — ${stageLabelRu(progress?.stage || 'transcribing')}`
-              : 'Перетащите сюда голосовое из Telegram, аудио или видеофайл'}
+              ? `${progress?.file_name || t('Файл')} — ${stageLabel(progress?.stage || 'transcribing')}`
+              : t('Перетащите сюда голосовое из Telegram, аудио или видеофайл')}
           </div>
-          <div className="dropzone-formats" aria-label="Поддерживаемые форматы">
+          <div className="dropzone-formats" aria-label={t('Поддерживаемые форматы')}>
             {['.ogg (Telegram)', '.mp3', '.wav', '.flac', '.m4a', '.mp4', '.mkv', '.webm'].map(
               (fmt) => (
                 <span key={fmt} className="format-pill">
@@ -547,7 +536,7 @@ export default function MediaScreenView({
                 className="progress-wrap-sm"
                 style={{ flex: 1 }}
                 role="progressbar"
-                aria-label="Прогресс расшифровки файла"
+                aria-label={t('Прогресс расшифровки файла')}
                 aria-valuenow={Math.round(progress.percent)}
                 aria-valuemin={0}
                 aria-valuemax={100}
@@ -563,7 +552,7 @@ export default function MediaScreenView({
                 className="btn btn-xs"
                 onClick={() => void cancelMediaTranscription()}
               >
-                Отмена
+                {t('Отмена')}
               </button>
             </div>
           )}
@@ -574,19 +563,19 @@ export default function MediaScreenView({
             <div className="media-result-bar">
               <div className="media-badges">
                 <span className="badge ok tabular">
-                  {`${result.speedup_x.toFixed(1).replace('.', ',')}× быстрее реального времени`}
+                  {t('{speed}× быстрее реального времени', { speed: formatSpeed(result.speedup_x) })}
                 </span>
                 <span className="badge">
-                  {`Язык: ${formatLangShort(result.detected_lang)}`}
+                  {t('Язык: {lang}', { lang: formatLangShort(result.detected_lang) })}
                 </span>
                 <span className="badge mono">{result.decoder_used}</span>
                 <span className="meta-count tabular">
-                  {`Длительность: ${formatDurationClock(result.duration_ms)}`}
+                  {t('Длительность: {duration}', { duration: formatDurationClock(result.duration_ms) })}
                 </span>
               </div>
 
               <SegmentedControl<ResultViewMode>
-                ariaLabel="Режим просмотра расшифровки"
+                ariaLabel={t('Режим просмотра расшифровки')}
                 size="sm"
                 value={viewMode}
                 onChange={setViewMode}
@@ -595,15 +584,15 @@ export default function MediaScreenView({
             </div>
 
             {viewMode === 'segments' ? (
-              <div className="segments-list" role="list" aria-label="Сегменты по таймкодам">
+              <div className="segments-list" role="list" aria-label={t('Сегменты по таймкодам')}>
                 {result.segments.map((seg, idx) => (
                   <button
                     key={`${seg.start_ms}-${idx}`}
                     type="button"
                     className="segment-row"
-                    title="Нажмите, чтобы скопировать сегмент"
+                    title={t('Нажмите, чтобы скопировать сегмент')}
                     onClick={() => {
-                      void copyText(seg.text).then(() => onToast('Сегмент скопирован'));
+                      void copyText(seg.text).then(() => onToast(t('Сегмент скопирован')));
                     }}
                   >
                     <span className="segment-time tabular">
@@ -621,7 +610,7 @@ export default function MediaScreenView({
               >
                 {viewMode === 'translation' && result.translated_text
                   ? result.translated_text
-                  : result.full_text || 'Речь в файле не обнаружена.'}
+                  : result.full_text || t('Речь в файле не обнаружена.')}
               </div>
             )}
 
@@ -640,7 +629,7 @@ export default function MediaScreenView({
                   }
                 >
                   <SparklesIcon size={13} />
-                  <span>В Студию</span>
+                  <span>{t('В Студию')}</span>
                 </button>
                 <button
                   type="button"
@@ -649,7 +638,7 @@ export default function MediaScreenView({
                   onClick={() => void handleSaveSrt()}
                 >
                   <DownloadIcon size={13} />
-                  <span>Сохранить .srt</span>
+                  <span>{t('Сохранить .srt')}</span>
                 </button>
                 <button
                   type="button"
@@ -657,18 +646,18 @@ export default function MediaScreenView({
                   onClick={() => void handleSaveTxt()}
                 >
                   <DownloadIcon size={13} />
-                  <span>Сохранить .txt</span>
+                  <span>{t('Сохранить .txt')}</span>
                 </button>
                 <TactileCopyButton
                   size="sm"
-                  label="Копировать SRT"
+                  label={t('Копировать SRT')}
                   disabled={result.segments.length === 0}
                   onCopy={handleCopySrt}
                 />
                 <TactileCopyButton
                   size="sm"
                   variant="primary"
-                  label="Копировать текст"
+                  label={t('Копировать текст')}
                   onCopy={handleCopyText}
                 />
               </div>

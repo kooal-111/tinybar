@@ -1,6 +1,10 @@
+import TinySelect from './ui/TinySelect';
+import { t, locale } from '../lib/i18n';
+import { formatShortcut, hotkeyError, tabIndexForShortcut } from '../lib/hotkeyError';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { playEarcon } from '../lib/earcons';
 import {
+  bindEvents,
   cancelDownload,
   checkAppUpdate,
   deleteModel,
@@ -77,7 +81,7 @@ const HOTKEY_META: Array<{ id: keyof HotkeyConfig; name: string; desc: string }>
   {
     id: 'live_subtitles',
     name: 'Живые субтитры системного звука ПК',
-    desc: 'Включает/выключает плавающую панель перевода звука с ПК (WASAPI Loopback)',
+    desc: 'Включает и выключает плавающую панель перевода системного звука',
   },
   {
     id: 'open_studio',
@@ -87,7 +91,7 @@ const HOTKEY_META: Array<{ id: keyof HotkeyConfig; name: string; desc: string }>
 ];
 
 function keyEventToShortcut(e: KeyboardEvent): string | null {
-  if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) {
+  if (e.repeat || e.isComposing || ['Control', 'Alt', 'AltGraph', 'Shift', 'Meta', 'OS'].includes(e.key)) {
     return null;
   }
   const parts: string[] = [];
@@ -108,10 +112,11 @@ function keyEventToShortcut(e: KeyboardEvent): string | null {
     key = e.code;
   } else if (e.key === ' ') {
     key = 'Space';
-  } else if (e.key.length === 1 && /^[a-zA-Z0-9]$/.test(e.key)) {
+  } else if ((!e.code || e.code === 'Unidentified') && /^[a-zA-Z0-9]$/.test(e.key)) {
     key = e.key.toUpperCase();
   } else {
-    key = e.code || e.key;
+    if (!e.code || e.code === 'Unidentified') return null;
+    key = e.code;
   }
   parts.push(key);
   return parts.join('+');
@@ -131,6 +136,7 @@ export default function SettingsModelsView({
   onToast,
 }: SettingsModelsViewProps) {
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
+  const [modelLimit, setModelLimit] = useState(12);
   const [modelFilter, setModelFilter] = useState('');
   const [modelCat, setModelCat] = useState<ModelCategoryFilter>('all');
   const [capturingHotkey, setCapturingHotkey] = useState<keyof HotkeyConfig | null>(null);
@@ -149,7 +155,6 @@ export default function SettingsModelsView({
   const hotkeysSecRef = useRef<HTMLDivElement | null>(null);
   const modelsSecRef = useRef<HTMLDivElement | null>(null);
   const systemSecRef = useRef<HTMLDivElement | null>(null);
-  const testingMicRef = useRef<boolean>(false);
 
   useEffect(() => {
     setPendingThreads(settings.cpu_threads);
@@ -180,12 +185,31 @@ export default function SettingsModelsView({
     return () => {
       active = false;
       unlisten?.();
-      if (testingMicRef.current) {
-        testingMicRef.current = false;
-        void stopMicTest();
-      }
     };
   }, []);
+
+  useEffect(() => {
+    if (!testingMic) return;
+    let active = true;
+    const stopWhenHidden = () => {
+      if (document.hidden) setTestingMic(false);
+    };
+    document.addEventListener('visibilitychange', stopWhenHidden);
+    const unbind = bindEvents(listenEvent('dictation:state', (ev) => {
+      if (active && ev.recording) setTestingMic(false);
+    }));
+    void startMicTest(settings.mic_device).catch((err) => {
+      if (!active) return;
+      setTestingMic(false);
+      onToast(extractErrorMessage(err, t('Не удалось запустить проверку микрофона')));
+    });
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', stopWhenHidden);
+      unbind();
+      void stopMicTest().catch(() => onToast(t('Не удалось остановить проверку микрофона')));
+    };
+  }, [testingMic, settings.mic_device, onToast]);
 
   useEffect(() => {
     if (!capturingHotkey) return;
@@ -202,6 +226,10 @@ export default function SettingsModelsView({
       }
       const combo = keyEventToShortcut(e);
       if (!combo) return;
+      if (tabIndexForShortcut(e) >= 0) {
+        onToast(t('Сочетание {key} используется для перехода между вкладками.', { key: formatShortcut(combo) }));
+        return;
+      }
       const next: AppSettings = {
         ...settings,
         hotkeys: {
@@ -219,7 +247,7 @@ export default function SettingsModelsView({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, [capturingHotkey, settings, onUpdateSettings]);
+  }, [capturingHotkey, settings, onUpdateSettings, onToast]);
 
   useEffect(() => {
     if (
@@ -231,9 +259,48 @@ export default function SettingsModelsView({
     }
   }, [downloadProgress]);
 
+  const language = locale();
+  const localizedModels = useMemo(() => {
+    if (language === 'ru') return models;
+    const names = typeof Intl.DisplayNames === 'function'
+      ? new Intl.DisplayNames([language], { type: 'language' })
+      : null;
+    const languageName = (code: string) =>
+      /^[a-z]{2,3}$/i.test(code) ? names?.of(code) ?? code.toUpperCase() : code;
+    return models.map((pack) => {
+      const code = pack.lang_code ?? '';
+      const translated = (name: string, description: string) => ({ ...pack, name, description });
+      switch (pack.kind) {
+        case 'asr': {
+          const langs = pack.starter ? 'en-ru-uk' : code;
+          return translated(pack.name, t('Распознавание речи · {langs}', {
+            langs: langs.split('-').map(languageName).join(', '),
+          }));
+        }
+        case 'vad':
+          return translated(pack.name, t('Определение речи и пауз'));
+        case 'lid':
+          return translated(pack.name, t('Автоопределение языка речи'));
+        case 'par':
+        case 'para':
+          return translated(pack.name, t('Разбиение текста на строки и абзацы'));
+        case 'translate_core':
+        case 'tr_core':
+          return translated('TinyTranslate Core', t('Общее ядро переводчика'));
+        case 'translate_lang':
+        case 'tr_lang':
+          return translated(t('Перевод · {lang} ({code})', {
+            lang: languageName(code), code: code.toUpperCase(),
+          }), t('Языковой пакет TinyTranslate'));
+        default:
+          return pack;
+      }
+    });
+  }, [models, language]);
+
   const filteredModels = useMemo(() => {
     const q = modelFilter.trim().toLowerCase();
-    return models.filter((m) => {
+    return localizedModels.filter((m) => {
       if (modelCat === 'installed' && !m.installed) return false;
       if (
         modelCat === 'asr' &&
@@ -259,7 +326,7 @@ export default function SettingsModelsView({
         (m.lang_code ?? '').toLowerCase().includes(q)
       );
     });
-  }, [models, modelFilter, modelCat]);
+  }, [localizedModels, modelFilter, modelCat]);
 
   const statusById = useMemo(() => {
     const map = new Map<string, HotkeyStatus>();
@@ -268,24 +335,6 @@ export default function SettingsModelsView({
     }
     return map;
   }, [hotkeyStatuses]);
-
-  const handleToggleMicTest = async () => {
-    if (testingMic) {
-      testingMicRef.current = false;
-      setTestingMic(false);
-      await stopMicTest();
-      return;
-    }
-    try {
-      await startMicTest(settings.mic_device);
-      testingMicRef.current = true;
-      setTestingMic(true);
-    } catch (err) {
-      testingMicRef.current = false;
-      setTestingMic(false);
-      onToast(extractErrorMessage(err, 'Не удалось запустить проверку микрофона'));
-    }
-  };
 
   const handleAddVocabWords = async (rawText: string) => {
     const candidates = rawText
@@ -322,6 +371,7 @@ export default function SettingsModelsView({
     const existingLower = new Set(settings.custom_vocab.map((w) => w.toLowerCase()));
     const merged = [...settings.custom_vocab];
     for (const term of DEFAULT_IT_VOCAB) {
+      if (merged.length >= 256) break;
       if (!existingLower.has(term.toLowerCase())) {
         existingLower.add(term.toLowerCase());
         merged.push(term);
@@ -332,7 +382,7 @@ export default function SettingsModelsView({
       vocab_enabled: true,
       custom_vocab: merged,
     });
-    onToast('IT-термины добавлены в личный словарь');
+    onToast(t('IT-термины добавлены в личный словарь'));
   };
 
   const handleCheckUpdate = async () => {
@@ -342,7 +392,7 @@ export default function SettingsModelsView({
       setUpdateInfo(info);
       onToast(info.status_message);
     } catch (err) {
-      onToast(extractErrorMessage(err, 'Ошибка проверки обновлений'));
+      onToast(extractErrorMessage(err, t('Ошибка проверки обновлений')));
     } finally {
       setCheckingUpdate(false);
     }
@@ -352,10 +402,10 @@ export default function SettingsModelsView({
     setInstallingUpdate(true);
     try {
       await installAppUpdate();
-      onToast('Обновление установлено');
+      onToast(t('Обновление установлено'));
     } catch (err) {
       setInstallingUpdate(false);
-      onToast(extractErrorMessage(err, 'Не удалось установить обновление'));
+      onToast(extractErrorMessage(err, t('Не удалось установить обновление')));
     }
   };
 
@@ -365,7 +415,7 @@ export default function SettingsModelsView({
       await downloadModel(packId);
     } catch (err) {
       setBusyPackId(null);
-      onToast(extractErrorMessage(err, 'Не удалось начать загрузку'));
+      onToast(extractErrorMessage(err, t('Не удалось начать загрузку')));
     }
   };
 
@@ -373,9 +423,9 @@ export default function SettingsModelsView({
     try {
       await cancelDownload();
       setBusyPackId(null);
-      onToast('Загрузка отменена');
+      onToast(t('Загрузка отменена'));
     } catch {
-      onToast('Не удалось отменить загрузку');
+      onToast(t('Не удалось отменить загрузку'));
     }
   };
 
@@ -383,9 +433,9 @@ export default function SettingsModelsView({
     try {
       await deleteModel(pack.id);
       await onRefreshModels();
-      onToast(`${pack.name} удалена`);
+      onToast(t('{name} удалена', { name: pack.name }));
     } catch (err) {
-      onToast(extractErrorMessage(err, 'Не удалось удалить пакет'));
+      onToast(extractErrorMessage(err, t('Не удалось удалить пакет')));
     }
   };
 
@@ -394,32 +444,30 @@ export default function SettingsModelsView({
   };
 
   return (
-    <section className="tab-panel" aria-label="Модели и настройки">
+    <section className="tab-panel" aria-label={t('Модели и настройки')}>
       <div className="panel-header">
         <div>
-          <h1 className="panel-title">Модели и настройки</h1>
-          <p className="panel-sub">
-            Личный словарь, живой спектр микрофона, 123 пакета моделей (SHA-256), хоткеи и обновления
-          </p>
+          <h1 className="panel-title">{t('Модели и настройки')}</h1>
+          <p className="panel-sub">{t('Устройства, горячие клавиши и локальные модели.')}</p>
         </div>
       </div>
 
       {/* Quick Jump Navigation */}
-      <div className="settings-jump-bar" role="navigation" aria-label="Быстрый переход по настройкам">
+      <div className="settings-jump-bar" role="navigation" aria-label={t('Быстрый переход по настройкам')}>
         <button type="button" className="chip" onClick={() => scrollToRef(vocabSecRef.current)}>
-          Личный словарь
+          {t('Личный словарь')}
         </button>
         <button type="button" className="chip" onClick={() => scrollToRef(audioSecRef.current)}>
-          Звук и микрофон
+          {t('Звук и микрофон')}
         </button>
         <button type="button" className="chip" onClick={() => scrollToRef(hotkeysSecRef.current)}>
-          Горячие клавиши
+          {t('Горячие клавиши')}
         </button>
         <button type="button" className="chip" onClick={() => scrollToRef(modelsSecRef.current)}>
-          Языковые пакеты (123)
+          {t('Языковые пакеты')}
         </button>
         <button type="button" className="chip" onClick={() => scrollToRef(systemSecRef.current)}>
-          Система и обновления
+          {t('Система и обновления')}
         </button>
       </div>
 
@@ -427,14 +475,12 @@ export default function SettingsModelsView({
       <div className="setting-row ram-highlight">
         <div className="setting-info">
           <span className="setting-name tabular">
-            {`Занято в RAM: ${Math.round(ramStatus.process_ram_mb)} МБ (${
-              ramStatus.models_loaded ? 'модели загружены' : 'модели выгружены'
-            })`}
+            {t('Основной процесс · {size} МБ ({state})', { size: Math.round(ramStatus.process_ram_mb), state: ramStatus.models_loaded ? t('модели загружены') : t('модели выгружены') })}
           </span>
           <span className="setting-desc">
             {settings.idle_unload_minutes > 0
-              ? `Авто-выгрузка после простоя ${settings.idle_unload_minutes} мин снижает расход в трее до ~31 МБ`
-              : 'Авто-выгрузка отключена — модели остаются в памяти'}
+              ? t('Модели выгружаются через {n} мин простоя', { n: settings.idle_unload_minutes })
+              : t('Авто-выгрузка отключена — модели остаются в памяти')}
           </span>
         </div>
         <div className="setting-right">
@@ -445,28 +491,28 @@ export default function SettingsModelsView({
             onClick={() => void onUnloadRam()}
           >
             <BoltRamIcon size={13} />
-            <span>{ramStatus.models_loaded ? 'Выгрузить сейчас' : 'Выгружено'}</span>
+            <span>{ramStatus.models_loaded ? t('Выгрузить сейчас') : t('Выгружено')}</span>
           </button>
         </div>
       </div>
 
       {/* Personal Dictionary / Context Biasing */}
       <div ref={vocabSecRef} className="section-label">
-        <span>Личный словарь и IT-термины (Context Biasing)</span>
-        <span className="meta-count tabular">{`${settings.custom_vocab.length} слов`}</span>
+        <span>{t('Личный словарь и IT-термины')}</span>
+        <span className="meta-count tabular">{t('Слов: {n}', { n: settings.custom_vocab.length })}</span>
       </div>
 
-      <section className="vocab-card" aria-label="Личный словарь распознавания речи">
+      <section className="vocab-card" aria-label={t('Личный словарь распознавания речи')}>
         <div
           className="setting-row"
           style={{ padding: 0, border: 'none', background: 'transparent', boxShadow: 'none' }}
         >
           <div className="setting-info">
             <span className="setting-name">
-              Учитывать личный словарь при диктовке и расшифровке файлов
+              {t('Учитывать личный словарь при диктовке и расшифровке файлов')}
             </span>
             <span className="setting-desc">
-              Направляет декодер речи на ваши термины, названия проектов и стек внутри русской речи
+              {t('Направляет декодер речи на ваши термины, названия проектов и стек внутри русской речи')}
             </span>
           </div>
           <button
@@ -474,7 +520,7 @@ export default function SettingsModelsView({
             className={`switch${settings.vocab_enabled ? ' on' : ''}`}
             role="switch"
             aria-checked={settings.vocab_enabled}
-            aria-label="Включить личный словарь"
+            aria-label={t('Включить личный словарь')}
             onClick={() =>
               void onUpdateSettings({
                 ...settings,
@@ -488,8 +534,8 @@ export default function SettingsModelsView({
           <input
             type="text"
             className="search-input"
-            placeholder="Добавьте термины через запятую (например: Tauri, Supabase, TON)…"
-            aria-label="Новый термин для личного словаря"
+            placeholder={t('Добавьте термины через запятую (например: Tauri, Supabase, TON)…')}
+            aria-label={t('Новый термин для личного словаря')}
             value={vocabInput}
             onChange={(e) => setVocabInput(e.target.value)}
             onKeyDown={(e) => {
@@ -505,14 +551,14 @@ export default function SettingsModelsView({
             disabled={!vocabInput.trim()}
             onClick={() => void handleAddVocabWords(vocabInput)}
           >
-            Добавить
+            {t('Добавить')}
           </button>
           <button
             type="button"
             className="btn btn-sm"
             onClick={() => void handleFillItPreset()}
           >
-            + IT-стек
+            {t('+ IT-стек')}
           </button>
           {settings.custom_vocab.length > 0 && (
             <button
@@ -525,21 +571,21 @@ export default function SettingsModelsView({
                 })
               }
             >
-              Очистить
+              {t('Очистить')}
             </button>
           )}
         </div>
 
         {settings.custom_vocab.length > 0 && (
-          <div className="vocab-chips" role="list" aria-label="Слова в личном словаре">
+          <div className="vocab-chips" role="list" aria-label={t('Слова в личном словаре')}>
             {settings.custom_vocab.map((word) => (
               <span key={word} className="vocab-chip" role="listitem">
                 <span>{word}</span>
                 <button
                   type="button"
                   className="vocab-chip-remove"
-                  aria-label={`Удалить ${word} из словаря`}
-                  title={`Удалить ${word}`}
+                  aria-label={t('Удалить {word} из словаря', { word })}
+                  title={t('Удалить {word}', { word })}
                   onClick={() => void handleRemoveVocabWord(word)}
                 >
                   <CloseIcon size={11} />
@@ -552,46 +598,39 @@ export default function SettingsModelsView({
 
       {/* Audio, Live Mic Spectrum Tester & Tactile Earcons */}
       <div ref={audioSecRef} className="section-label">
-        <span>Звук, микрофон и тактильный отклик</span>
+        <span>{t('Звук, микрофон и тактильный отклик')}</span>
       </div>
 
       <div className={`mic-tester-card${testingMic ? ' testing' : ''}`}>
         <div className="setting-info">
-          <span className="setting-name">Микрофон (WASAPI • 16-полосный спектр речи)</span>
+          <span className="setting-name">{t('Микрофон (16-полосный спектр речи)')}</span>
           <span className="setting-desc">
-            Проверьте живой тембр микрофона без загрузки моделей ИИ в память
+            {t('Проверьте живой тембр микрофона без загрузки моделей ИИ в память')}
           </span>
         </div>
         <div className="mic-tester-controls">
-          <select
-            className="select"
-            style={{ flex: '1 1 190px', minWidth: 140 }}
-            aria-label="Устройство микрофона"
+          <TinySelect
+            style={{ flex: '1 1 190px', minWidth: 'min(140px, 100%)' }}
+            label={t('Устройство микрофона')}
             value={settings.mic_device ?? ''}
-            onChange={(e) => {
-              const nextMic = e.target.value || null;
+            onChange={(next) => {
+              const nextMic = next || null;
               void onUpdateSettings({
                 ...settings,
                 mic_device: nextMic,
               });
-              if (testingMic) {
-                void startMicTest(nextMic).catch(() => {});
-              }
             }}
-          >
-            <option value="">По умолчанию Windows</option>
-            {devices.map((d) => (
-              <option key={d.name} value={d.name}>
-                {d.name}
-              </option>
-            ))}
-          </select>
+            options={[
+              { code: '', label: t('Системный по умолчанию') },
+              ...devices.map(d => ({ code: d.name, label: d.name })),
+            ]}
+          />
 
           <div className="mic-tester-well">
             <VoiceSpectrumCanvas
-              active={testingMic || audioLevel > 0.01}
-              level={audioLevel}
-              bands={audioBands}
+              active={testingMic}
+              level={testingMic ? audioLevel : 0}
+              bands={testingMic ? audioBands : null}
               variant="meter"
               palette="voice"
             />
@@ -601,10 +640,10 @@ export default function SettingsModelsView({
             type="button"
             className={`btn btn-sm ${testingMic ? 'btn-rec recording' : ''}`}
             aria-pressed={testingMic}
-            onClick={() => void handleToggleMicTest()}
+            onClick={() => setTestingMic((value) => !value)}
           >
             {testingMic ? <StopSquareIcon size={12} /> : <MicIcon size={13.5} />}
-            <span>{testingMic ? 'Стоп тест' : 'Проверить'}</span>
+            <span>{testingMic ? t('Стоп тест') : t('Проверить')}</span>
           </button>
         </div>
       </div>
@@ -613,10 +652,10 @@ export default function SettingsModelsView({
         <div className="setting-info">
           <span className="setting-name" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <VolumeCueIcon size={14} />
-            <span>Мягкий звуковой сигнал старта и вставки диктовки</span>
+            <span>{t('Мягкий звуковой сигнал старта и вставки диктовки')}</span>
           </span>
           <span className="setting-desc">
-            Тихий стеклянный аккорд при вызове капсулы хоткеем, завершении и отмене (Web Audio, 0 КБ файлов)
+            {t('Тихий стеклянный аккорд при вызове капсулы хоткеем, завершении и отмене (Web Audio, 0 КБ файлов)')}
           </span>
         </div>
         <div className="setting-right">
@@ -625,14 +664,14 @@ export default function SettingsModelsView({
             className="btn btn-xs"
             onClick={() => playEarcon('test', true)}
           >
-            Прослушать
+            {t('Прослушать')}
           </button>
           <button
             type="button"
             className={`switch${settings.sound_cues ? ' on' : ''}`}
             role="switch"
             aria-checked={settings.sound_cues}
-            aria-label="Звуковой отклик диктовки"
+            aria-label={t('Звуковой отклик диктовки')}
             onClick={() => {
               const nextVal = !settings.sound_cues;
               if (nextVal) playEarcon('start', true);
@@ -647,28 +686,23 @@ export default function SettingsModelsView({
 
       <div className="setting-row">
         <div className="setting-info">
-          <span className="setting-name">Язык и режим диктовки</span>
+          <span className="setting-name">{t('Язык и режим диктовки')}</span>
           <span className="setting-desc">
-            По нажатию (Toggle) или Push-to-Talk (пока зажата клавиша)
+            {t('По нажатию (Toggle) или Push-to-Talk (пока зажата клавиша)')}
           </span>
         </div>
         <div className="setting-right">
-          <select
-            className="select"
-            aria-label="Язык диктовки по умолчанию"
+          <TinySelect
+            label={t('Язык диктовки по умолчанию')}
             value={settings.dictation_lang}
-            onChange={(e) =>
-              void onUpdateSettings({ ...settings, dictation_lang: e.target.value })
+            onChange={(next) =>
+              void onUpdateSettings({ ...settings, dictation_lang: next })
             }
-          >
-            {DICTATION_LANGUAGES.map((l) => (
-              <option key={l.code} value={l.code}>
-                {l.short}
-              </option>
-            ))}
-          </select>
+            compact
+            options={DICTATION_LANGUAGES}
+          />
           <SegmentedControl<DictationMode>
-            ariaLabel="Режим диктовки по умолчанию"
+            ariaLabel={t('Режим диктовки по умолчанию')}
             size="sm"
             value={settings.dictation_mode}
             onChange={(mode) =>
@@ -678,8 +712,8 @@ export default function SettingsModelsView({
               })
             }
             options={[
-              { value: 'toggle', label: 'Toggle' },
-              { value: 'hold', label: 'Push-to-Talk' },
+              { value: 'toggle', label: t('Нажать') },
+              { value: 'hold', label: t('Удерживать') },
             ]}
           />
         </div>
@@ -687,30 +721,30 @@ export default function SettingsModelsView({
 
       <div className="setting-row">
         <div className="setting-info">
-          <span className="setting-name">Пауза для конца фразы</span>
-          <span className="setting-desc">Сколько тишины ждать, прежде чем закрыть предложение</span>
+          <span className="setting-name">{t('Пауза для конца фразы')}</span>
+          <span className="setting-desc">{t('Сколько тишины ждать, прежде чем закрыть предложение')}</span>
         </div>
-        <select
-          className="select"
-          aria-label="Пауза для конца фразы"
-          value={settings.pause_ms}
-          onChange={(e) =>
-            void onUpdateSettings({ ...settings, pause_ms: Number(e.target.value) })
+        <TinySelect
+          label={t('Пауза для конца фразы')}
+          value={String(settings.pause_ms)}
+          onChange={(next) =>
+            void onUpdateSettings({ ...settings, pause_ms: Number(next) })
           }
-        >
-          <option value={0}>Только по кнопке стоп (не рвать фразы)</option>
-          <option value={1200}>Быстро (1,2 сек)</option>
-          <option value={2000}>Комфортно (2,0 сек)</option>
-          <option value={3500}>Неспешная диктовка (3,5 сек)</option>
-          <option value={480}>Как в Telegram (0,5 сек)</option>
-        </select>
+          options={[
+            { code: '0', label: t('Только по кнопке стоп (не рвать фразы)') },
+            { code: '1200', label: t('Быстро (1,2 сек)') },
+            { code: '2000', label: t('Комфортно (2,0 сек)') },
+            { code: '3500', label: t('Неспешная диктовка (3,5 сек)') },
+            { code: '480', label: t('Как в Telegram (0,5 сек)') },
+          ]}
+        />
       </div>
 
       <div className="setting-row">
         <div className="setting-info">
-          <span className="setting-name">Авто-точка на паузах</span>
+          <span className="setting-name">{t('Авто-точка на паузах')}</span>
           <span className="setting-desc">
-            Если выключено, знаки препинания ставит только сама модель по смыслу без принудительной точки
+            {t('Если выключено, знаки препинания ставит только сама модель по смыслу без принудительной точки')}
           </span>
         </div>
         <button
@@ -718,7 +752,7 @@ export default function SettingsModelsView({
           className={`switch${settings.auto_period_on_pause ? ' on' : ''}`}
           role="switch"
           aria-checked={settings.auto_period_on_pause}
-          aria-label="Авто-точка на паузах"
+          aria-label={t('Авто-точка на паузах')}
           onClick={() =>
             void onUpdateSettings({
               ...settings,
@@ -730,20 +764,26 @@ export default function SettingsModelsView({
 
       {/* Hotkeys */}
       <div ref={hotkeysSecRef} className="section-label">
-        <span>Горячие клавиши (обновляют меню трея сразу, Esc — отмена)</span>
+        <span>{t('Горячие клавиши (обновляют меню трея сразу, Esc — отмена)')}</span>
       </div>
+      {hotkeyStatuses.some(st => st.conflict?.kind === 'pending') && (
+        <p className="setting-desc" role="status">{t('Ожидаем подтверждения сочетаний в системном окне.')}</p>
+      )}
       {HOTKEY_META.map((item) => {
         const st = statusById.get(item.id);
-        const hasConflict = Boolean(st && (!st.registered || st.conflict_reason));
+        const pending = st?.conflict?.kind === 'pending';
+        const assigned = st?.registered && st.shortcut.replace(/\s/g, '').toLowerCase() !== settings.hotkeys[item.id].replace(/\s/g, '').toLowerCase();
+        const hasConflict = st && !pending && (!st.registered || st.conflict_reason);
         const isCap = capturingHotkey === item.id;
         return (
           <div key={item.id} className="setting-row">
             <div className="setting-info">
-              <span className="setting-name">{item.name}</span>
-              <span className="setting-desc">{item.desc}</span>
+              <span className="setting-name">{t(item.name)}</span>
+              <span className="setting-desc">{t(item.desc)}</span>
+              {assigned && <span className="setting-desc">{t('Назначено системой: {key}', { key: st.shortcut })}</span>}
               {hasConflict && (
                 <span className="setting-err" role="alert">
-                  {st?.conflict_reason || 'Не удалось зарегистрировать сочетание'}
+                  {hotkeyError(st)}
                 </span>
               )}
             </div>
@@ -751,10 +791,10 @@ export default function SettingsModelsView({
               <button
                 type="button"
                 className={`hotkey-btn${isCap ? ' recording' : ''}${hasConflict ? ' conflict' : ''}`}
-                aria-label={`Изменить горячую клавишу: ${item.name}`}
+                aria-label={t('Изменить горячую клавишу: {name}', { name: t(item.name) })}
                 onClick={() => setCapturingHotkey(isCap ? null : item.id)}
               >
-                {isCap ? 'Нажмите клавиши…' : settings.hotkeys[item.id].replace(/\+/g, ' + ')}
+                {isCap ? t('Нажмите клавиши…') : formatShortcut(settings.hotkeys[item.id])}
               </button>
             </div>
           </div>
@@ -763,23 +803,23 @@ export default function SettingsModelsView({
 
       {/* Models List */}
       <div ref={modelsSecRef} className="section-label">
-        <span>Языковые пакеты — 82 языка перевода и 37 пакетов речи</span>
+        <span>{t('Языковые пакеты — 82 языка перевода и 37 пакетов речи')}</span>
         <span className="meta-count tabular">
-          {models.filter((m) => m.installed).length} из {models.length}
+          {t('Установлено {n} из {total}', { n: models.filter((m) => m.installed).length, total: models.length })}
         </span>
       </div>
 
       <div className="history-toolbar">
         <SegmentedControl<ModelCategoryFilter>
-          ariaLabel="Фильтр пакетов моделей"
+          ariaLabel={t('Фильтр пакетов моделей')}
           size="sm"
           value={modelCat}
-          onChange={setModelCat}
+          onChange={(category) => { setModelCat(category); setModelLimit(12); }}
           options={[
-            { value: 'all', label: 'Все (123)' },
-            { value: 'installed', label: 'Установленные' },
-            { value: 'asr', label: 'Речь (ASR)' },
-            { value: 'translate', label: 'Перевод (82 яз.)' },
+            { value: 'all', label: t('Все ({n})', { n: models.length }) },
+            { value: 'installed', label: t('Установленные') },
+            { value: 'asr', label: t('Речь (ASR)') },
+            { value: 'translate', label: t('Перевод (82 яз.)') },
           ]}
         />
       </div>
@@ -791,18 +831,18 @@ export default function SettingsModelsView({
         <input
           type="search"
           className="search-input"
-          placeholder="Фильтр 123 пакетов (например: DE, ZH, JA, KK, ASR, Перевод)…"
-          aria-label="Фильтр языковых пакетов"
+          placeholder={t('Поиск по названию или коду языка…')}
+          aria-label={t('Фильтр языковых пакетов')}
           value={modelFilter}
-          onChange={(e) => setModelFilter(e.target.value)}
+          onChange={(e) => { setModelFilter(e.target.value); setModelLimit(12); }}
         />
         {modelFilter && (
           <button
             type="button"
             className="search-clear-btn"
-            aria-label="Очистить фильтр моделей"
-            title="Очистить фильтр"
-            onClick={() => setModelFilter('')}
+            aria-label={t('Очистить фильтр моделей')}
+            title={t('Очистить фильтр')}
+            onClick={() => { setModelFilter(''); setModelLimit(12); }}
           >
             <CloseIcon size={11.5} />
           </button>
@@ -810,7 +850,7 @@ export default function SettingsModelsView({
       </div>
 
       <div className="model-grid">
-        {filteredModels.map((pack) => {
+        {filteredModels.slice(0, modelLimit).map((pack) => {
           const isActiveDl =
             (busyPackId === pack.id || downloadProgress?.pack_id === pack.id) &&
             (downloadProgress?.stage === 'downloading' ||
@@ -823,21 +863,21 @@ export default function SettingsModelsView({
                 <span className="setting-name">{pack.name}</span>
                 <span className="setting-desc tabular">
                   {formatSizeMb(pack.size_mb)} •{' '}
-                  {pack.installed ? 'Установлено' : 'Доступно к загрузке'} • {pack.description}
+                  {pack.installed ? t('Установлено') : t('Доступно к загрузке')} • {pack.description}
                 </span>
               </div>
               <div className="setting-right">
                 {pack.installed ? (
                   <>
-                    <span className="badge ok">Готово</span>
+                    <span className="badge ok">{t('Установлено')}</span>
                     {!pack.starter && (
                       <button
                         type="button"
                         className="btn btn-xs btn-danger-ghost"
-                        aria-label={`Удалить ${pack.name}`}
+                        aria-label={t('Удалить {name}', { name: pack.name })}
                         onClick={() => void handleDeleteModel(pack)}
                       >
-                        Удалить
+                        {t('Удалить')}
                       </button>
                     )}
                   </>
@@ -846,7 +886,7 @@ export default function SettingsModelsView({
                     <div
                       className="progress-wrap-sm"
                       role="progressbar"
-                      aria-label={`Загрузка ${pack.name}`}
+                      aria-label={t('Загрузка {name}', { name: pack.name })}
                       aria-valuenow={pct}
                       aria-valuemin={0}
                       aria-valuemax={100}
@@ -861,18 +901,18 @@ export default function SettingsModelsView({
                       className="btn btn-xs"
                       onClick={() => void handleCancelDownload()}
                     >
-                      Отмена
+                      {t('Отмена')}
                     </button>
                   </>
                 ) : (
                   <button
                     type="button"
                     className="btn btn-xs btn-primary"
-                    aria-label={`Скачать ${pack.name}`}
+                    aria-label={t('Скачать {name}', { name: pack.name })}
                     disabled={busyPackId !== null}
                     onClick={() => void handleDownload(pack.id)}
                   >
-                    Скачать
+                    {t('Скачать')}
                   </button>
                 )}
               </div>
@@ -880,28 +920,42 @@ export default function SettingsModelsView({
           );
         })}
         {filteredModels.length === 0 && (
-          <div className="card empty-state">Модели по запросу не найдены</div>
+          <div className="card empty-state">{t('Модели по запросу не найдены')}</div>
         )}
       </div>
 
+      {filteredModels.length > modelLimit && (
+        <button type="button" className="btn" onClick={() => setModelLimit((n) => n + 12)}>
+          {t('Показать ещё {n} · {shown} из {total}', {
+            n: Math.min(12, filteredModels.length - modelLimit), shown: modelLimit, total: filteredModels.length,
+          })}
+        </button>
+      )}
+
       {/* System & Auto-Updater */}
       <div ref={systemSecRef} className="section-label">
-        <span>Система, внешний вид и обновления</span>
+        <span>{t('Система, внешний вид и обновления')}</span>
       </div>
 
-      <section className="updater-card" aria-label="Проверка обновлений TinyBar">
+      <section className="updater-card" aria-label={t('Проверка обновлений TinyBar')}>
         <div
           className="setting-row"
           style={{ padding: 0, border: 'none', background: 'transparent', boxShadow: 'none' }}
         >
           <div className="setting-info">
             <span className="setting-name">
-              TinyBar v0.2.0 • Автообновление через GitHub Releases
+              {t('TinyBar v0.2.0 • Автообновление через GitHub Releases')}
             </span>
             <span className="setting-desc">
               {updateInfo
-                ? updateInfo.status_message
-                : 'Проверяет криптографически подписанный манифест latest.json (Ed25519 minisign)'}
+                ? locale() === 'ru'
+                  ? updateInfo.status_message
+                  : updateInfo.available && updateInfo.latest_version
+                    ? t('Доступна версия {version}', { version: updateInfo.latest_version ?? "?" })
+                    : updateInfo.latest_version
+                      ? t('Установлена последняя версия {version}', { version: updateInfo.current_version })
+                      : t('Установлена версия {version} · обновления недоступны', { version: updateInfo.current_version })
+                : t('Проверяет криптографически подписанный манифест latest.json (Ed25519 minisign)')}
             </span>
           </div>
           <div className="setting-right">
@@ -913,8 +967,8 @@ export default function SettingsModelsView({
                 onClick={() => void handleInstallUpdate()}
               >
                 {installingUpdate
-                  ? `Обновляю (${Math.round(updateProgress?.percent ?? 0)}%)…`
-                  : `Установить v${updateInfo.latest_version}`}
+                  ? t('Обновляю ({percent}%)…', { percent: Math.round(updateProgress?.percent ?? 0) })
+                  : t('Установить v{version}', { version: updateInfo.latest_version ?? "?" })}
               </button>
             ) : (
               <button
@@ -923,140 +977,207 @@ export default function SettingsModelsView({
                 disabled={checkingUpdate}
                 onClick={() => void handleCheckUpdate()}
               >
-                {checkingUpdate ? 'Проверяю…' : 'Проверить обновления'}
+                {checkingUpdate ? t('Проверяю…') : t('Проверить обновления')}
               </button>
             )}
           </div>
         </div>
       </section>
 
-      <div className="setting-row">
-        <div className="setting-info">
-          <span className="setting-name">Тема оформления</span>
-          <span className="setting-desc">
-            Obsidian Glass (тёмная) или Frosted Pearl (светлая), синхронизируется с Windows 11
-          </span>
-        </div>
-        <SegmentedControl<ThemeMode>
-          ariaLabel="Тема оформления"
-          size="sm"
-          value={settings.theme}
-          onChange={(nextTheme) =>
-            void onUpdateSettings({ ...settings, theme: nextTheme })
-          }
-          options={[
-            { value: 'system', label: 'Системная' },
-            { value: 'dark', label: 'Тёмная' },
-            { value: 'light', label: 'Светлая' },
-          ]}
-        />
-      </div>
-
-      <div className="setting-row">
-        <div className="setting-info">
-          <span className="setting-name">Потоки CPU</span>
-          <span className="setting-desc">
-            Ускоряет второй проход, расшифровку файлов и beam=4 перевод
-          </span>
-        </div>
-        <div className="setting-right">
-          <input
-            type="range"
-            className="slider"
-            min={2}
-            max={16}
-            step={2}
-            aria-label="Количество потоков CPU"
-            value={pendingThreads}
-            onChange={(e) => setPendingThreads(Number(e.target.value))}
-            onPointerUp={() => {
-              if (pendingThreads !== settings.cpu_threads) {
-                void onUpdateSettings({ ...settings, cpu_threads: pendingThreads });
-              }
-            }}
-            onKeyUp={() => {
-              if (pendingThreads !== settings.cpu_threads) {
-                void onUpdateSettings({ ...settings, cpu_threads: pendingThreads });
-              }
-            }}
-            onBlur={() => {
-              if (pendingThreads !== settings.cpu_threads) {
-                void onUpdateSettings({ ...settings, cpu_threads: pendingThreads });
-              }
-            }}
+      <div className="setting-group" role="group" aria-label={t('Оформление и производительность')}>
+        <div className="setting-row">
+          <div className="setting-info">
+            <label className="setting-name" htmlFor="ui-language">{t('Язык интерфейса')}</label>
+          </div>
+          <TinySelect
+            id="ui-language"
+            label={t('Язык интерфейса')}
+            value={settings.ui_language}
+            onChange={(next) => void onUpdateSettings({ ...settings, ui_language: next })}
+            options={[
+              { code: 'system', label: t('Как в системе') },
+              { code: 'en', label: 'English', lang: 'en' },
+              { code: 'de', label: 'Deutsch', lang: 'de' },
+              { code: 'es', label: 'Español', lang: 'es' },
+              { code: 'ru', label: 'Русский', lang: 'ru' },
+              { code: 'zh', label: '简体中文', lang: 'zh-Hans' },
+            ]}
           />
-          <span className="tabular" style={{ width: 22, textAlign: 'right', fontWeight: 600 }}>
-            {pendingThreads}
-          </span>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <span className="setting-name">{t('Тема оформления')}</span>
+            <span className="setting-desc">
+              {t('Автоматически подстраиваться под систему или выбрать тему')}
+            </span>
+          </div>
+          <SegmentedControl<ThemeMode>
+            ariaLabel={t('Тема оформления')}
+            size="sm"
+            value={settings.theme}
+            onChange={(nextTheme) =>
+              void onUpdateSettings({ ...settings, theme: nextTheme })
+            }
+            options={[
+              { value: 'system', label: t('Системная') },
+              { value: 'dark', label: t('Тёмная') },
+              { value: 'light', label: t('Светлая') },
+            ]}
+          />
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <span className="setting-name">{t('Потоки CPU')}</span>
+            <span className="setting-desc">
+              {t('Ускоряет второй проход, расшифровку файлов и beam=4 перевод')}
+            </span>
+          </div>
+          <div className="setting-right">
+            <input
+              type="range"
+              className="slider"
+              min={2}
+              max={16}
+              step={2}
+              aria-label={t('Количество потоков CPU')}
+              value={pendingThreads}
+              onChange={(e) => setPendingThreads(Number(e.target.value))}
+              onPointerUp={() => {
+                if (pendingThreads !== settings.cpu_threads) {
+                  void onUpdateSettings({ ...settings, cpu_threads: pendingThreads });
+                }
+              }}
+              onKeyUp={() => {
+                if (pendingThreads !== settings.cpu_threads) {
+                  void onUpdateSettings({ ...settings, cpu_threads: pendingThreads });
+                }
+              }}
+              onBlur={() => {
+                if (pendingThreads !== settings.cpu_threads) {
+                  void onUpdateSettings({ ...settings, cpu_threads: pendingThreads });
+                }
+              }}
+            />
+            <span className="tabular" style={{ width: 22, textAlign: 'right', fontWeight: 600 }}>
+              {pendingThreads}
+            </span>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <span className="setting-name">{t('Выгрузка моделей при простое')}</span>
+            <span className="setting-desc">{t('Освобождает веса из оперативной памяти')}</span>
+          </div>
+          <TinySelect
+            label={t('Таймер выгрузки моделей')}
+            value={String(settings.idle_unload_minutes)}
+            onChange={(next) =>
+              void onUpdateSettings({
+                ...settings,
+                idle_unload_minutes: Number(next),
+              })
+            }
+            options={[
+              ...[1, 3, 5, 10, 15].map(n => ({ code: String(n), label: t('{n} мин', { n }) })),
+              { code: '0', label: t('Не выгружать') },
+            ]}
+          />
+        </div>
+        {/Windows/i.test(navigator.userAgent) && (
+          <div className="setting-row">
+            <div className="setting-info">
+              <span className="setting-name">{t('Экономия памяти WebView2')}</span>
+              <span className="setting-desc" id="webview-memory-hint">
+                {t('Отключает ускорение GPU. Нагрузка на CPU может вырасти. Требуется перезапуск TinyBar.')}
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              className={`switch${settings.low_memory_webview ? ' on' : ''}`}
+              aria-label={t('Экономия памяти WebView2')}
+              aria-describedby="webview-memory-hint"
+              aria-checked={settings.low_memory_webview}
+              onClick={() => void onUpdateSettings({
+                ...settings,
+                low_memory_webview: !settings.low_memory_webview,
+              })}
+            />
+          </div>
+        )}
+      </div>
+
+      <div className="setting-group" role="group" aria-label={t('Автовставка и запуск')}>
+        <div className="setting-row">
+          <div className="setting-info">
+            <span className="setting-name">{t('Автовставка после быстрой диктовки')}</span>
+            <span className="setting-desc">
+              {settings.quick_paste_policy === 'never'
+                ? t('Текст остаётся в истории. Буфер обмена не меняется.')
+                : settings.quick_paste_policy === 'ask'
+                  ? t('Перед вставкой показывать текст и запрашивать подтверждение.')
+                  : t('Сразу вставлять текст в окно, где началась диктовка.')}
+            </span>
+          </div>
+          <SegmentedControl<AppSettings['quick_paste_policy']>
+            ariaLabel={t('Автовставка после быстрой диктовки')}
+            size="sm"
+            value={settings.quick_paste_policy}
+            onChange={(quick_paste_policy) => void onUpdateSettings({ ...settings, quick_paste_policy })}
+            options={[
+              { value: 'allow', label: t('Разрешать') },
+              { value: 'ask', label: t('Спрашивать') },
+              { value: 'never', label: t('Никогда') },
+            ]}
+          />
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <span className="setting-name">{t('Восстанавливать буфер обмена')}</span>
+            <span className="setting-desc">
+              {t('Возвращает исходный буфер через 650 мс после авто-вставки')}
+            </span>
+          </div>
+          <button
+            type="button"
+            className={`switch${settings.restore_clipboard ? ' on' : ''}`}
+            role="switch"
+            aria-checked={settings.restore_clipboard}
+            aria-label={t('Восстанавливать буфер обмена')}
+            onClick={() =>
+              void onUpdateSettings({
+                ...settings,
+                restore_clipboard: !settings.restore_clipboard,
+              })
+            }
+          />
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <span className="setting-name">{t('Запускать при входе в систему')}</span>
+            <span className="setting-desc">{t('При наличии системного трея запускается свёрнутым')}</span>
+          </div>
+          <button
+            type="button"
+            className={`switch${settings.autostart ? ' on' : ''}`}
+            role="switch"
+            aria-checked={settings.autostart}
+            aria-label={t('Автозапуск при входе в систему')}
+            onClick={() =>
+              void onUpdateSettings({
+                ...settings,
+                autostart: !settings.autostart,
+              })
+            }
+          />
         </div>
       </div>
 
-      <div className="setting-row">
-        <div className="setting-info">
-          <span className="setting-name">Выгрузка моделей при простое</span>
-          <span className="setting-desc">Освобождает веса из оперативной памяти</span>
-        </div>
-        <select
-          className="select"
-          aria-label="Таймер выгрузки моделей"
-          value={settings.idle_unload_minutes}
-          onChange={(e) =>
-            void onUpdateSettings({
-              ...settings,
-              idle_unload_minutes: Number(e.target.value),
-            })
-          }
-        >
-          <option value={1}>1 мин</option>
-          <option value={3}>3 мин</option>
-          <option value={5}>5 мин</option>
-          <option value={10}>10 мин</option>
-          <option value={15}>15 мин</option>
-          <option value={0}>Не выгружать</option>
-        </select>
-      </div>
-
-      <div className="setting-row">
-        <div className="setting-info">
-          <span className="setting-name">Восстанавливать буфер обмена</span>
-          <span className="setting-desc">
-            Возвращает исходный буфер через 650 мс после авто-вставки
-          </span>
-        </div>
-        <button
-          type="button"
-          className={`switch${settings.restore_clipboard ? ' on' : ''}`}
-          role="switch"
-          aria-checked={settings.restore_clipboard}
-          aria-label="Восстанавливать буфер обмена"
-          onClick={() =>
-            void onUpdateSettings({
-              ...settings,
-              restore_clipboard: !settings.restore_clipboard,
-            })
-          }
-        />
-      </div>
-
-      <div className="setting-row">
-        <div className="setting-info">
-          <span className="setting-name">Запускать вместе с Windows 11</span>
-          <span className="setting-desc">Стартует сразу в трее без всплывающего окна</span>
-        </div>
-        <button
-          type="button"
-          className={`switch${settings.autostart ? ' on' : ''}`}
-          role="switch"
-          aria-checked={settings.autostart}
-          aria-label="Автозапуск с Windows 11"
-          onClick={() =>
-            void onUpdateSettings({
-              ...settings,
-              autostart: !settings.autostart,
-            })
-          }
-        />
-      </div>
     </section>
   );
 }

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,61 @@ use tracing::{debug, info};
 use crate::asr::{load_asr_models, load_lid_model};
 use crate::models::ModelManager;
 use crate::translator::base_lang_code;
+
+/// Keep the DOM, event listeners and drafts alive while an HWND is in the tray.
+/// Hiding a Tauri window alone doesn't tell its WebView2 controller to stop drawing.
+#[cfg(windows)]
+pub(crate) fn sync_webview_memory(window: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, IsWindowVisible, GA_ROOT};
+    use windows_core::Interface;
+    use tauri::Manager;
+
+    let label = window.label().to_owned();
+    let app = window.app_handle().clone();
+    if let Err(err) = window.with_webview(move |webview| {
+        let controller = webview.controller();
+        // SAFETY: Tauri runs this closure on the owning UI thread. All COM handles
+        // stay on that thread and ParentWindow writes into a valid HWND slot.
+        unsafe {
+            let mut parent = Default::default();
+            if controller.ParentWindow(&mut parent).is_err() {
+                return;
+            }
+            // Read the current top-level HWND instead of a queued visibility flag:
+            // hotkeys can reopen an overlay before its hide callback runs.
+            let root = GetAncestor(HWND(parent.0), GA_ROOT);
+            if root.0.is_null() {
+                return;
+            }
+            let visible = IsWindowVisible(root).as_bool();
+            if !visible {
+                crate::overlays::hidden(&app, &label);
+            }
+            if let Err(err) = controller.SetIsVisible(visible) {
+                debug!(%label, %err, "WebView2 visibility update failed");
+            }
+            // Older runtimes may not expose _19. Do not suspend JavaScript, since
+            // background dictation and OCR still deliver events to hidden windows.
+            if let Ok(view) = controller.CoreWebView2().and_then(|v| v.cast::<ICoreWebView2_19>()) {
+                let target = if visible {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                };
+                if let Err(err) = view.SetMemoryUsageTargetLevel(target) {
+                    debug!(%label, %err, "WebView2 memory hint rejected");
+                }
+            }
+        }
+    }) {
+        debug!(%err, "Cannot reach WebView2 controller");
+    }
+}
 
 /// Snapshot of loaded AI models and process memory usage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +114,9 @@ impl Drop for JobGuard<'_> {
 pub struct AiRuntime {
     models: Arc<ModelManager>,
     state: RwLock<LoadedState>,
+    // Keep file I/O outside the state lock so status queries never wait on a cold load.
+    asr_load: Mutex<()>,
+    translator_load: Mutex<()>,
     active_jobs: AtomicUsize,
 }
 
@@ -67,6 +125,8 @@ impl AiRuntime {
         Self {
             models,
             state: RwLock::new(LoadedState::default()),
+            asr_load: Mutex::new(()),
+            translator_load: Mutex::new(()),
             active_jobs: AtomicUsize::new(0),
         }
     }
@@ -121,6 +181,7 @@ impl AiRuntime {
             .unwrap_or("unknown.tzf")
             .to_string();
 
+        let _load = self.asr_load.lock().map_err(|_| "Ошибка блокировки загрузки ASR".to_string())?;
         let (cached_asr, cached_lid) = {
             let guard = self
                 .state
@@ -184,6 +245,21 @@ impl AiRuntime {
         let tgt_base = base_lang_code(tgt).to_ascii_lowercase();
         let key = (src_base.clone(), tgt_base.clone());
 
+        if let Some(tr) = self
+            .state
+            .read()
+            .map_err(|_| "Состояние AI-движка повреждено (RwLock poisoned).".to_string())?
+            .translators
+            .get(&key)
+        {
+            return Ok(Arc::clone(tr));
+        }
+
+        // All language pairs share one core. Recheck both caches after waiting for the loader.
+        let _load = self
+            .translator_load
+            .lock()
+            .map_err(|_| "Ошибка блокировки загрузки переводчика".to_string())?;
         let existing_core = {
             let guard = self
                 .state
@@ -372,6 +448,19 @@ mod tests {
     }
 
     #[test]
+    fn detached_job_blocks_unload_after_session_ends() {
+        let (rt, dir) = temp_runtime();
+        let rt = Arc::new(rt);
+        let session = rt.begin_owned_job();
+        let worker = rt.begin_owned_job();
+        drop(session);
+        assert!(!rt.unload_all());
+        drop(worker);
+        assert!(rt.unload_all());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn idle_unload_zero_never_unloads() {
         let (rt, dir) = temp_runtime();
         rt.touch();
@@ -383,7 +472,9 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn real_models_smoke() {
-        let mm = Arc::new(ModelManager::new_default().expect("default model manager"));
+        // Never read or modify the desktop user's installed models in this integration test.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-models");
+        let mm = Arc::new(ModelManager::new_at(dir).expect("test model directory"));
         mm.download_starter_packs(|p| {
             if p.stage == "ready" || p.stage == "error" {
                 println!(
@@ -415,8 +506,19 @@ mod tests {
         file_tr.finish();
         let _ = file_tr.count();
 
-        let tr_ru_en = rt.get_or_load_translator("ru", "en", 2).expect("load ru->en");
-        let _tr_en_ru = rt.get_or_load_translator("en", "ru", 2).expect("load en->ru");
+        let start = std::sync::Barrier::new(3);
+        let load = |src: &str, tgt: &str| {
+            start.wait();
+            rt.get_or_load_translator(src, tgt, 2).expect("load translator")
+        };
+        let (tr_ru_en, tr_en_ru, duplicate) = std::thread::scope(|s| {
+            let first = s.spawn(|| load("ru", "en"));
+            let second = s.spawn(|| load("en", "ru"));
+            let duplicate = load("ru", "en");
+            (first.join().unwrap(), second.join().unwrap(), duplicate)
+        });
+        assert!(Arc::ptr_eq(&tr_ru_en.core, &tr_en_ru.core));
+        assert!(Arc::ptr_eq(&tr_ru_en, &duplicate));
 
         let params = TranslateParams {
             src_lang: "ru".to_string(),

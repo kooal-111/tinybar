@@ -1,3 +1,4 @@
+import { t } from '../lib/i18n';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckIcon,
@@ -11,6 +12,7 @@ import VoiceSpectrumCanvas from '../components/ui/VoiceSpectrumCanvas';
 import {
   copyText,
   isTauri,
+  bindOverlayEvents,
   listenEvent,
   pauseLiveSubtitles,
   stopLiveSubtitles,
@@ -27,15 +29,15 @@ export default function SubtitlesWindow() {
   const [committedSource, setCommittedSource] = useState<string>(
     inTauri
       ? ''
-      : 'WASAPI loopback captures system audio directly from your render endpoint'
+      : 'WASAPI captures system audio'
   );
   const [partialSource, setPartialSource] = useState<string>(
-    inTauri ? '' : 'with zero virtual audio cables…'
+    inTauri ? '' : 'without virtual cables.'
   );
   const [translated, setTranslated] = useState<string>(
     inTauri
       ? ''
-      : 'WASAPI Loopback захватывает системный звук напрямую с устройства вывода без виртуальных аудиокабелей.'
+      : 'WASAPI записывает системный звук без виртуальных кабелей.'
   );
   const [audioLevel, setAudioLevel] = useState<number>(inTauri ? 0 : 0.58);
   const [audioBands, setAudioBands] = useState<number[] | null>(() =>
@@ -45,14 +47,13 @@ export default function SubtitlesWindow() {
   const [largeFont, setLargeFont] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedFlash, setCopiedFlash] = useState<boolean>(false);
-  const barRef = useRef<HTMLElement | null>(null);
+  const copyTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     let active = true;
-    const unlisteners: Array<() => void> = [];
 
-    const bind = async () => {
-      const u1 = await listenEvent('subtitles:state', (ev) => {
+    const unbind = bindOverlayEvents(
+      listenEvent('subtitles:state', (ev) => {
         if (!active) return;
         setActiveStream(ev.active);
         setPaused(ev.paused);
@@ -69,9 +70,8 @@ export default function SubtitlesWindow() {
         } else if (!ev.paused) {
           setClickThrough(false);
         }
-      });
-
-      const u2 = await listenEvent('subtitles:update', (ev) => {
+      }),
+      listenEvent('subtitles:update', (ev) => {
         if (!active) return;
         setActiveStream(true);
         setCommittedSource(ev.committed_source);
@@ -83,30 +83,21 @@ export default function SubtitlesWindow() {
           setSrcLang(ev.detected_lang);
         }
         setAudioLevel(Math.max(0, Math.min(1, ev.audio_level)));
-      });
-
-      const u3 = await listenEvent('audio:level', (ev) => {
+      }),
+      listenEvent('audio:level', (ev) => {
         if (!active) return;
         if (ev.source && ev.source !== 'loopback') return;
         setAudioLevel(Math.max(0, Math.min(1, ev.level)));
         if (ev.bands && ev.bands.length > 0) {
           setAudioBands(ev.bands);
         }
-      });
-
-      const list = [u1, u2, u3];
-      if (!active) {
-        for (const fn of list) fn();
-      } else {
-        unlisteners.push(...list);
-      }
-    };
-
-    void bind();
+      }),
+    );
 
     return () => {
       active = false;
-      for (const fn of unlisteners) fn();
+      window.clearTimeout(copyTimer.current);
+      unbind();
     };
   }, []);
 
@@ -127,7 +118,8 @@ export default function SubtitlesWindow() {
     try {
       await pauseLiveSubtitles(next);
     } catch {
-      // Ignore
+      setPaused(paused);
+      setErrorMsg(t('Не удалось переключить паузу'));
     }
   }, [paused]);
 
@@ -139,7 +131,8 @@ export default function SubtitlesWindow() {
     try {
       await copyText(text);
       setCopiedFlash(true);
-      window.setTimeout(() => setCopiedFlash(false), 1400);
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopiedFlash(false), 1400);
     } catch {
       // Ignore
     }
@@ -171,10 +164,9 @@ export default function SubtitlesWindow() {
   return (
     <div className="subtitles-shell">
       <section
-        ref={barRef}
         className={`subtitles-bar${clickThrough ? ' locked' : ''}`}
         role="region"
-        aria-label="Живые субтитры системного звука"
+        aria-label={t('Живые субтитры системного звука')}
         data-tauri-drag-region
       >
         <div className="subtitles-left" data-tauri-drag-region>
@@ -187,8 +179,7 @@ export default function SubtitlesWindow() {
               level={paused ? 0 : audioLevel}
               bands={paused ? null : audioBands}
               variant="subtitles"
-              palette="cyan"
-              auraTargetRef={barRef}
+              palette="neutral"
             />
           </div>
         </div>
@@ -199,8 +190,8 @@ export default function SubtitlesWindow() {
               ? errorMsg
               : sourceCombined ||
                 (paused
-                  ? 'Субтитры на паузе'
-                  : 'Слушаю системный звук ПК (WASAPI Loopback)… включите видео или созвон')}
+                  ? t('Субтитры на паузе')
+                  : t('Слушаю системный звук… включите видео или созвон'))}
           </div>
           <div
             className={`subtitles-translated-line${largeFont ? ' lg' : ''}`}
@@ -208,10 +199,10 @@ export default function SubtitlesWindow() {
             data-tauri-drag-region
           >
             {copiedFlash
-              ? 'Субтитры скопированы в буфер обмена'
+              ? t('Субтитры скопированы в буфер обмена')
               : translated ||
                 sourceCombined ||
-                'Ожидание речи в системном аудиопотоке…'}
+                t('Ожидание речи в системном аудиопотоке…')}
           </div>
         </div>
 
@@ -219,8 +210,8 @@ export default function SubtitlesWindow() {
           <button
             type="button"
             className={`sub-icon-btn${largeFont ? ' active' : ''}`}
-            title="Крупный шрифт субтитров"
-            aria-label="Увеличить размер шрифта субтитров"
+            title={t('Крупный шрифт субтитров')}
+            aria-label={t('Увеличить размер шрифта субтитров')}
             aria-pressed={largeFont}
             onClick={() => setLargeFont((v) => !v)}
           >
@@ -230,8 +221,8 @@ export default function SubtitlesWindow() {
           <button
             type="button"
             className={`sub-icon-btn${paused ? ' active' : ''}`}
-            title={paused ? 'Продолжить субтитры' : 'Пауза'}
-            aria-label={paused ? 'Продолжить субтитры' : 'Поставить субтитры на паузу'}
+            title={paused ? t('Продолжить субтитры') : t('Пауза')}
+            aria-label={paused ? t('Продолжить субтитры') : t('Поставить субтитры на паузу')}
             aria-pressed={paused}
             onClick={() => void handleTogglePause()}
           >
@@ -241,8 +232,8 @@ export default function SubtitlesWindow() {
           <button
             type="button"
             className={`sub-icon-btn${copiedFlash ? ' active' : ''}`}
-            title="Копировать текущие субтитры"
-            aria-label="Копировать текущие субтитры"
+            title={t('Копировать текущие субтитры')}
+            aria-label={t('Копировать текущие субтитры')}
             onClick={() => void handleCopy()}
           >
             {copiedFlash ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
@@ -253,10 +244,10 @@ export default function SubtitlesWindow() {
             className={`sub-icon-btn${clickThrough ? ' active' : ''}`}
             title={
               clickThrough
-                ? 'Сквозные клики включены (отключите через хоткей Alt+Shift+S)'
-                : 'Включить сквозные клики поверх видео'
+                ? t('Сквозные клики включены. Чтобы выйти, остановите субтитры в приложении.')
+                : t('Включить сквозные клики поверх видео')
             }
-            aria-label="Режим сквозных кликов поверх видео"
+            aria-label={t('Режим сквозных кликов поверх видео')}
             aria-pressed={clickThrough}
             onClick={() => void handleToggleClickThrough()}
           >
@@ -266,8 +257,8 @@ export default function SubtitlesWindow() {
           <button
             type="button"
             className="sub-icon-btn close"
-            title="Остановить живые субтитры"
-            aria-label="Остановить и закрыть живые субтитры"
+            title={t('Остановить живые субтитры')}
+            aria-label={t('Остановить и закрыть живые субтитры')}
             onClick={() => void handleClose()}
           >
             <CloseIcon size={13} />

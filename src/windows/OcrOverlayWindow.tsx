@@ -1,7 +1,9 @@
+import { t } from '../lib/i18n';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CrosshairOcrIcon } from '../components/ui/Icons';
 import TactileCopyButton from '../components/ui/TactileCopyButton';
 import {
+  bindOverlayEvents,
   cancelOcrCapture,
   copyText,
   extractErrorMessage,
@@ -10,58 +12,53 @@ import {
   listenEvent,
   submitOcrSelection,
 } from '../lib/tauri';
-import type { OcrResult } from '../types';
+import { ocrSelection, type DragBox } from '../lib/ocrGeometry';
+import type { OcrRegionRequest, OcrResult } from '../types';
 import { formatLangShort, formatSecondsRu } from '../types';
 
-interface DragBox {
-  startX: number;
-  startY: number;
-  curX: number;
-  curY: number;
-}
+const viewport = () => ({ width: window.innerWidth, height: window.innerHeight });
 
 export default function OcrOverlayWindow() {
   const inTauri = isTauri();
   const [imageUrl, setImageUrl] = useState<string>(() =>
     inTauri ? '' : getMockOcrSnapshotDataUrl()
   );
-  const [scaleFactor, setScaleFactor] = useState<number>(() =>
-    typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
-  );
-  const [snapWidth, setSnapWidth] = useState<number>(0);
+  const [snapshot, setSnapshot] = useState({ width: 0, height: 0 });
   const [drag, setDrag] = useState<DragBox | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
   const [previewResult, setPreviewResult] = useState<OcrResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const draggingRef = useRef<boolean>(false);
+  const captureId = useRef(0);
 
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | undefined;
-
-    listenEvent('ocr:snapshot', (ev) => {
-      if (!active) return;
-      setImageUrl(ev.image_data_url);
-      if (ev.width > 0) {
-        setSnapWidth(ev.width);
-      }
-      if (ev.scale_factor > 0) {
-        setScaleFactor(ev.scale_factor);
-      }
+    const reset = () => {
+      captureId.current++;
+      draggingRef.current = false;
       setDrag(null);
       setPreviewResult(null);
       setErrorMsg(null);
       setBusy(false);
-    })
-      .then((fn) => {
-        if (active) unlisten = fn;
-        else fn();
-      })
-      .catch(() => {});
+    };
+    const unbind = bindOverlayEvents(
+      listenEvent('ocr:snapshot', (ev) => {
+        if (!active) return;
+        reset();
+        setImageUrl(ev.image_data_url);
+        setSnapshot({ width: ev.width, height: ev.height });
+      }),
+      listenEvent('ocr:cleared', () => {
+        if (!active) return;
+        reset();
+        setImageUrl('');
+        setSnapshot({ width: 0, height: 0 });
+      }),
+    );
 
     return () => {
       active = false;
-      unlisten?.();
+      unbind();
     };
   }, []);
 
@@ -75,36 +72,28 @@ export default function OcrOverlayWindow() {
     }
   }, []);
 
-  const computeEffectiveScale = useCallback(() => {
-    if (snapWidth > 0 && typeof window !== 'undefined' && window.innerWidth > 0) {
-      return snapWidth / window.innerWidth;
-    }
-    return scaleFactor || (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
-  }, [snapWidth, scaleFactor]);
-
   const submitBox = useCallback(
-    async (x: number, y: number, width: number, height: number) => {
+    async (region: OcrRegionRequest) => {
+      if (!imageUrl || !region.width || !region.height) return;
+      const id = captureId.current;
+      draggingRef.current = false;
       setBusy(true);
       try {
-        const res = await submitOcrSelection({
-          x,
-          y,
-          width,
-          height,
-          scale_factor: computeEffectiveScale(),
-        });
+        const res = await submitOcrSelection(region);
+        if (captureId.current !== id) return;
         setBusy(false);
         setDrag(null);
         if (!inTauri) {
           setPreviewResult(res);
         }
       } catch (err) {
+        if (captureId.current !== id) return;
         setBusy(false);
         setDrag(null);
-        setErrorMsg(extractErrorMessage(err, 'Не удалось распознать текст'));
+        setErrorMsg(extractErrorMessage(err, t('Не удалось распознать текст')));
       }
     },
-    [computeEffectiveScale, inTauri]
+    [inTauri, imageUrl]
   );
 
   useEffect(() => {
@@ -114,12 +103,12 @@ export default function OcrOverlayWindow() {
         void handleCancel();
       } else if (e.key === 'Enter' && !busy) {
         e.preventDefault();
-        void submitBox(0, 0, window.innerWidth, window.innerHeight);
+        void submitBox({ x: 0, y: 0, ...snapshot, scale_factor: 1 });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleCancel, submitBox, busy]);
+  }, [handleCancel, submitBox, busy, snapshot]);
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button === 2) {
@@ -166,40 +155,30 @@ export default function OcrOverlayWindow() {
       // Ignore
     }
 
-    const x = Math.round(Math.min(drag.startX, e.clientX));
-    const y = Math.round(Math.min(drag.startY, e.clientY));
-    const width = Math.round(Math.abs(e.clientX - drag.startX));
-    const height = Math.round(Math.abs(e.clientY - drag.startY));
-
-    if (width < 8 || height < 8) {
+    const selection = ocrSelection(snapshot, viewport(), { ...drag, curX: e.clientX, curY: e.clientY });
+    if (!selection || selection.region.width < 6 || selection.region.height < 6) {
       setDrag(null);
       return;
     }
 
-    await submitBox(x, y, width, height);
+    await submitBox(selection.region);
   };
 
-  const rect = drag
-    ? {
-        left: Math.min(drag.startX, drag.curX),
-        top: Math.min(drag.startY, drag.curY),
-        width: Math.abs(drag.curX - drag.startX),
-        height: Math.abs(drag.curY - drag.startY),
-      }
-    : null;
+  const rect = drag ? ocrSelection(snapshot, viewport(), drag) : null;
 
   return (
     <div
       className="ocr-overlay"
       role="application"
-      aria-label="Выделение области экрана для OCR-перевода"
+      aria-label={t('Выделение области экрана для OCR-перевода')}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={(e) => void onPointerUp(e)}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        void handleCancel();
+      onPointerCancel={() => {
+        draggingRef.current = false;
+        setDrag(null);
       }}
+      onContextMenu={(e) => e.preventDefault()}
     >
       {imageUrl && (
         <img
@@ -207,6 +186,9 @@ export default function OcrOverlayWindow() {
           alt=""
           className="ocr-snapshot-img"
           draggable={false}
+          onLoad={({ currentTarget }) => {
+            if (!inTauri) setSnapshot({ width: currentTarget.naturalWidth, height: currentTarget.naturalHeight });
+          }}
         />
       )}
 
@@ -224,7 +206,7 @@ export default function OcrOverlayWindow() {
         >
           {busy && <div className="ocr-scan-beam" aria-hidden="true" />}
           <span className={`ocr-size-badge tabular${rect.top < 38 ? ' inside' : ''}`}>
-            {`${Math.round(rect.width)} × ${Math.round(rect.height)} px`}
+            {`${rect.region.width} × ${rect.region.height} px`}
           </span>
         </div>
       )}
@@ -235,16 +217,16 @@ export default function OcrOverlayWindow() {
           <span>OCR</span>
         </span>
         {busy ? (
-          <span>Распознаю текст и открываю перевод…</span>
+          <span>{t('Распознаю текст и открываю перевод…')}</span>
         ) : errorMsg ? (
           <span>{errorMsg}</span>
         ) : (
           <>
-            <span>Выделите область с текстом</span>
+            <span>{t('Выделите область с текстом')}</span>
             <span className="kbd">Enter</span>
-            <span>весь экран</span>
+            <span>{t('весь экран')}</span>
             <span className="kbd">Esc</span>
-            <span>отмена</span>
+            <span>{t('отмена')}</span>
           </>
         )}
       </div>
@@ -253,7 +235,7 @@ export default function OcrOverlayWindow() {
         <div
           className="ocr-preview-result"
           role="region"
-          aria-label="Результат OCR-перевода"
+          aria-label={t('Результат OCR-перевода')}
           onPointerDown={(e) => e.stopPropagation()}
         >
           <div className="pane-label">
@@ -265,7 +247,7 @@ export default function OcrOverlayWindow() {
             <TactileCopyButton
               variant="primary"
               size="xs"
-              label="Копировать перевод"
+              label={t('Копировать перевод')}
               onCopy={async () => {
                 const txt = previewResult.translated_text || previewResult.recognized_text;
                 if (!txt) return false;

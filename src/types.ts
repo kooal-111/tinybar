@@ -1,3 +1,4 @@
+import { locale, t } from './lib/i18n';
 export type ThemeMode = 'system' | 'dark' | 'light';
 export type WindowMode = 'main' | 'capsule' | 'popover' | 'ocr' | 'subtitles';
 export type MainTab = 'studio' | 'translate' | 'media' | 'history' | 'settings';
@@ -41,7 +42,10 @@ export interface AppSettings {
   loopback_device: string | null;
   cpu_threads: number;
   idle_unload_minutes: number;
+  ui_language: string;
+  low_memory_webview: boolean;
   restore_clipboard: boolean;
+  quick_paste_policy: 'allow' | 'ask' | 'never';
   autostart: boolean;
   sound_cues: boolean;
   default_src_lang: string;
@@ -58,6 +62,10 @@ export interface HotkeyStatus {
   action: keyof HotkeyConfig | string;
   shortcut: string;
   registered: boolean;
+  conflict?:
+    | { kind: 'pending' | 'unavailable' | 'empty' | 'reserved' | 'duplicate' }
+    | { kind: 'invalid' | 'registration'; detail: string }
+    | null;
   conflict_reason: string | null;
 }
 
@@ -323,6 +331,25 @@ export const DEFAULT_IT_VOCAB: string[] = [
 /**
  * Full 82+ language & regional variant catalog supported by `tinytranslate` (`models.json`).
  */
+const names = new Map<string, Intl.DisplayNames>();
+function localizedLanguage(option: LanguageOption): LanguageOption {
+  const { label, code, short } = option;
+  const variants: Record<string, string> = { en: 'en-US', pt: 'pt-BR', es: 'es-419', zh: 'zh-Hans', 'zh-tw': 'zh-Hant' };
+  return {
+    ...option,
+    get short() { return code === 'auto' ? t('Авто') : short; },
+    get label() {
+      if (locale() === 'ru') return label;
+      if (code === 'auto') return t(label);
+      if (!Intl.DisplayNames) return short;
+      const lang = locale();
+      if (!names.has(lang)) names.set(lang, new Intl.DisplayNames([lang], { type: 'language' }));
+      const tag = option.baseCode ? variants[code] ?? code : code;
+      return (names.get(lang)?.of(tag) ?? code) + ' (' + short + ')';
+    },
+  };
+}
+
 export const TRANSLATE_LANGUAGES: LanguageOption[] = [
   { code: 'ru', label: 'Русский (RU)', short: 'RU', baseCode: 'ru' },
   { code: 'en', label: 'Английский — США (EN-US)', short: 'EN', baseCode: 'en' },
@@ -415,10 +442,10 @@ export const TRANSLATE_LANGUAGES: LanguageOption[] = [
   { code: 'ku', label: 'Курдский (KU)', short: 'KU', baseCode: 'ku' },
   { code: 'ps', label: 'Пушту (PS)', short: 'PS', baseCode: 'ps' },
   { code: 'so', label: 'Сомалийский (SO)', short: 'SO', baseCode: 'so' },
-];
+].map(localizedLanguage);
 
 export const SOURCE_TRANSLATE_LANGUAGES: LanguageOption[] = [
-  { code: 'auto', label: 'Автоопределение (Авто)', short: 'АВТО' },
+  localizedLanguage({ code: 'auto', label: 'Автоопределение (Авто)', short: 'АВТО' }),
   ...TRANSLATE_LANGUAGES,
 ];
 
@@ -443,7 +470,7 @@ export const DICTATION_LANGUAGES: LanguageOption[] = [
   { code: 'be', label: 'Белорусский (BE)', short: 'BE' },
   { code: 'hi', label: 'Хинди (HI)', short: 'HI' },
   { code: 'vi', label: 'Вьетнамский (VI)', short: 'VI' },
-];
+].map(localizedLanguage);
 
 export function baseLangCode(code: string): string {
   const c = code.trim().toLowerCase();
@@ -454,24 +481,23 @@ export function baseLangCode(code: string): string {
 }
 
 export function formatLangShort(code: string): string {
-  if (code.toLowerCase() === 'auto') return 'АВТО';
+  if (code.toLowerCase() === 'auto') return t('Авто').toUpperCase();
   const found = TRANSLATE_LANGUAGES.find((l) => l.code === code.toLowerCase());
   return found ? found.short : code.toUpperCase();
 }
 
 export function formatSizeMb(mb: number): string {
-  if (mb < 1) {
-    return `${mb.toFixed(1).replace('.', ',')} МБ`;
-  }
-  return `${(Math.round(mb * 10) / 10).toString().replace('.', ',')} МБ`;
+  const size = mb.toLocaleString(locale(), { minimumFractionDigits: mb < 1 ? 1 : 0, maximumFractionDigits: 1 });
+  return size + ' ' + t('МБ');
 }
 
 export function formatSecondsRu(ms: number): string {
   const sec = Math.max(0, ms / 1000);
-  return `${sec.toFixed(2).replace('.', ',')} сек`;
+  return sec.toLocaleString(locale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ' + t('сек');
 }
 
 export function pluralRu(n: number, one: string, few: string, many: string): string {
+  if (locale() !== 'ru') return n + ' ' + t(n === 1 ? one : many);
   const abs = Math.abs(Math.floor(n)) % 100;
   const n1 = abs % 10;
   if (abs > 10 && abs < 20) return `${n} ${many}`;

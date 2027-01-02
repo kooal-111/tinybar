@@ -1358,6 +1358,7 @@ pub struct Model {
 pub struct LangInfo {
     pub code: String,
     /// `code` NUL-terminated (the C API hands it out).
+    #[cfg(feature = "c-api")]
     pub code0: String,
     /// The full stop a sentence gets when the model wrote none.
     pub full_stop: char,
@@ -1386,7 +1387,10 @@ pub enum Units {
 
 impl LangInfo {
     pub(crate) fn new(code: &str) -> LangInfo {
-        LangInfo { code: code.into(), code0: crate::compat::cat2(code, "\0"), full_stop: '.', quotes: None, own: String::new(), units: Units::Word,
+        LangInfo { code: code.into(),
+                   #[cfg(feature = "c-api")]
+                   code0: crate::compat::cat2(code, "\0"),
+                   full_stop: '.', quotes: None, own: String::new(), units: Units::Word,
                    ends: String::new(), trim: String::new() }
     }
 }

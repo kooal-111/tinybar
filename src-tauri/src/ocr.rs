@@ -7,6 +7,11 @@
 //! - Linux: `grim` / `gnome-screenshot` snapshot + `tesseract` offline OCR.
 
 use std::io::Cursor;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::{fs, process::Command, time::Duration};
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::win32::run_helper;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -55,14 +60,6 @@ pub fn encode_bgra_to_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8
         ));
     }
 
-    let mut rgba = Vec::with_capacity(expected);
-    for px in bgra[..expected].chunks_exact(4) {
-        rgba.push(px[2]);
-        rgba.push(px[1]);
-        rgba.push(px[0]);
-        rgba.push(255);
-    }
-
     let mut png_bytes = Vec::with_capacity(expected / 3);
     {
         let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
@@ -72,9 +69,20 @@ pub fn encode_bgra_to_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8
         let mut writer = encoder
             .write_header()
             .map_err(|e| format!("Не удалось записать заголовок PNG: {e}"))?;
-        writer
-            .write_image_data(&rgba)
-            .map_err(|e| format!("Не удалось закодировать снимок экрана в PNG: {e}"))?;
+        // Convert one scanline at a time instead of keeping a second full monitor image.
+        use std::io::Write;
+        let encode_error = |e| format!("Не удалось закодировать снимок экрана в PNG: {e}");
+        let mut stream = writer.stream_writer().map_err(encode_error)?;
+        let stride = width as usize * 4;
+        let mut rgba = vec![0; stride];
+        for row in bgra[..expected].chunks_exact(stride) {
+            for (dst, px) in rgba.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                dst.copy_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+            stream.write_all(&rgba).map_err(|e| encode_error(e.into()))?;
+        }
+        stream.finish().map_err(encode_error)?;
+        writer.finish().map_err(encode_error)?;
     }
 
     Ok(png_bytes)
@@ -152,13 +160,9 @@ pub fn capture_cursor_monitor_snapshot() -> Result<CapturedScreen, String> {
     {
         capture_cursor_monitor_windows()
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        capture_cursor_monitor_macos()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        capture_cursor_monitor_linux()
+        capture_desktop_snapshot()
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
@@ -246,7 +250,7 @@ fn capture_cursor_monitor_windows() -> Result<CapturedScreen, String> {
     use std::mem::size_of;
     use windows::Win32::Foundation::{HANDLE, HWND, POINT};
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleDC, CreateDIBSection, GetDC, GetDeviceCaps, GetMonitorInfoW,
+        BitBlt, CreateCompatibleDC, CreateDIBSection, GdiFlush, GetDC, GetDeviceCaps, GetMonitorInfoW,
         MonitorFromPoint, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         HGDIOBJ, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
     };
@@ -355,7 +359,7 @@ fn capture_cursor_monitor_windows() -> Result<CapturedScreen, String> {
     if prev_obj.is_invalid() {
         return Err("Не удалось выбрать DIB-секцию в контекст GDI (SelectObject).".to_string());
     }
-    let _select_guard = SelectedObjectGuard {
+    let select_guard = SelectedObjectGuard {
         hdc: mem_dc.hdc,
         prev_obj,
     };
@@ -374,6 +378,9 @@ fn capture_cursor_monitor_windows() -> Result<CapturedScreen, String> {
             SRCCOPY,
         )
         .map_err(|e| format!("Не удалось скопировать пиксели экрана (BitBlt): {e}"))?;
+        if !GdiFlush().as_bool() {
+            return Err("Не удалось завершить копирование снимка экрана (GdiFlush).".into());
+        }
     }
 
     let byte_len = (width as usize)
@@ -382,8 +389,13 @@ fn capture_cursor_monitor_windows() -> Result<CapturedScreen, String> {
         .ok_or_else(|| "Переполнение размера кадра при захвате экрана.".to_string())?;
 
     // SAFETY: `CreateDIBSection` allocated at least `width * height * 4` contiguous bytes at `bits_ptr`,
-    // and `BitBlt` completed synchronously before we copy the slice into owned `Vec<u8>`.
+    // and GdiFlush completed the bitmap write before we access its pixels.
     let mut bgra = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, byte_len).to_vec() };
+    // Deselect before deleting the bitmap. Release the full-size DIB before PNG encoding.
+    drop(select_guard);
+    drop(dib_guard);
+    drop(mem_dc);
+    drop(screen_dc);
     // GDI `BitBlt(..., SRCCOPY)` can leave the alpha byte at 0; normalize alpha to 255.
     for px in bgra.chunks_exact_mut(4) {
         px[3] = 255;
@@ -402,86 +414,52 @@ fn capture_cursor_monitor_windows() -> Result<CapturedScreen, String> {
     })
 }
 
-#[cfg(target_os = "macos")]
-fn capture_cursor_monitor_macos() -> Result<CapturedScreen, String> {
-    use std::fs;
-    use std::process::Command;
-
-    let tmp_path = std::env::temp_dir().join(format!("tinybar-ocr-{}.png", uuid::Uuid::new_v4()));
-    let status = Command::new("screencapture")
-        .args(["-x", "-t", "png"])
-        .arg(&tmp_path)
-        .status()
-        .map_err(|e| format!("Не удалось запустить утилиту screencapture: {e}"))?;
-
-    if !status.success() || !tmp_path.is_file() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(
-            "Не удалось сделать снимок экрана. Проверьте разрешение «Запись экрана» для TinyBar в Системных настройках."
-                .to_string(),
-        );
-    }
-
-    let png_bytes = fs::read(&tmp_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Не удалось прочитать временный файл снимка экрана: {e}")
-    })?;
-    let _ = fs::remove_file(&tmp_path);
-
-    let (bgra, width, height) = decode_png_to_bgra(&png_bytes)?;
-    let mut png_data_url = String::with_capacity(22 + (png_bytes.len() * 4 / 3) + 4);
-    png_data_url.push_str("data:image/png;base64,");
-    BASE64_STANDARD.encode_string(&png_bytes, &mut png_data_url);
-
-    Ok(CapturedScreen {
-        bgra,
-        origin_x: 0,
-        origin_y: 0,
-        width,
-        height,
-        scale_factor: 1.0,
-        png_data_url,
-    })
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn private_ocr_dir() -> Result<tempfile::TempDir, String> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix("tinybar-ocr-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|e| format!("Не удалось подготовить временную папку OCR: {e}"))
 }
 
-#[cfg(target_os = "linux")]
-fn capture_cursor_monitor_linux() -> Result<CapturedScreen, String> {
-    use std::fs;
-    use std::process::Command;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn capture_desktop_snapshot() -> Result<CapturedScreen, String> {
+    let dir = private_ocr_dir()?;
+    let tmp_path = dir.path().join("screen.png");
+    let timeout = Duration::from_secs(10);
 
-    let tmp_path = std::env::temp_dir().join(format!("tinybar-ocr-{}.png", uuid::Uuid::new_v4()));
-
-    let grim_ok = Command::new("grim")
-        .arg(&tmp_path)
-        .status()
-        .is_ok_and(|s| s.success())
-        && tmp_path.is_file();
-
-    let captured = if grim_ok {
-        true
-    } else {
-        Command::new("gnome-screenshot")
-            .arg("-f")
-            .arg(&tmp_path)
-            .status()
-            .is_ok_and(|s| s.success())
-            && tmp_path.is_file()
-    };
-
-    if !captured {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(
-            "Не удалось сделать снимок экрана: установите пакет «grim» (Wayland) или «gnome-screenshot» (X11/GNOME)."
-                .to_string(),
+    #[cfg(target_os = "macos")]
+    {
+        // Restrict screencapture to a single file even with multiple displays.
+        let result = run_helper(
+            Command::new("/usr/sbin/screencapture").args(["-x", "-m", "-t", "png"]).arg(&tmp_path),
+            timeout,
         );
+        if result.is_err() || !tmp_path.is_file() {
+            return Err("Не удалось сделать снимок. В настройках «Конфиденциальность и безопасность» разрешите TinyBar запись экрана, затем перезапустите приложение.".into());
+        }
     }
 
-    let png_bytes = fs::read(&tmp_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Не удалось прочитать временный снимок экрана: {e}")
-    })?;
-    let _ = fs::remove_file(&tmp_path);
+    #[cfg(target_os = "linux")]
+    {
+        if run_helper(Command::new("grim").arg(&tmp_path), timeout).is_err()
+            || !tmp_path.is_file()
+        {
+            let _ = fs::remove_file(&tmp_path);
+            let result = run_helper(
+                Command::new("gnome-screenshot").arg("-f").arg(&tmp_path),
+                timeout,
+            );
+            if result.is_err() || !tmp_path.is_file() {
+                return Err("Не удалось сделать снимок. Установите grim для совместимых композиторов Wayland или gnome-screenshot для X11/GNOME и разрешите захват экрана.".into());
+            }
+        }
+    }
 
+    let png_bytes = fs::read(&tmp_path)
+        .map_err(|e| format!("Не удалось прочитать временный снимок экрана: {e}"))?;
     let (bgra, width, height) = decode_png_to_bgra(&png_bytes)?;
     let mut png_data_url = String::with_capacity(22 + (png_bytes.len() * 4 / 3) + 4);
     png_data_url.push_str("data:image/png;base64,");
@@ -643,11 +621,7 @@ fn estimate_edge_neutral_bgra(bgra: &[u8], w: u32, h: u32) -> [u8; 4] {
         }
     }
 
-    let avg_luma = if count > 0 {
-        (luma_sum / count).min(255) as u8
-    } else {
-        240
-    };
+    let avg_luma = luma_sum.checked_div(count).unwrap_or(240).min(255) as u8;
     [avg_luma, avg_luma, avg_luma, 255]
 }
 
@@ -680,23 +654,22 @@ fn add_uniform_border_bgra(
 
 /// Crops `rect` out of `snapshot` and runs offline OS-native text recognition.
 pub fn recognize_region_text(
-    snapshot: &CapturedScreen,
+    snapshot: impl std::borrow::Borrow<CapturedScreen>,
     rect: &OcrSelectionRect,
 ) -> Result<String, String> {
+    let screen = snapshot.borrow();
     let (cropped_bgra, width, height) =
-        crop_and_prepare_bgra(&snapshot.bgra, snapshot.width, snapshot.height, rect)?;
+        crop_and_prepare_bgra(&screen.bgra, screen.width, screen.height, rect)?;
+    // The IPC caller transfers ownership so the full screen can go before native OCR.
+    drop(snapshot);
 
     #[cfg(windows)]
     {
-        recognize_bgra_windows(&cropped_bgra, width, height)
+        recognize_bgra_windows(cropped_bgra, width, height)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        recognize_bgra_macos(&cropped_bgra, width, height)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        recognize_bgra_linux(&cropped_bgra, width, height)
+        recognize_bgra_unix(&cropped_bgra, width, height)
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
@@ -706,7 +679,7 @@ pub fn recognize_region_text(
 }
 
 #[cfg(windows)]
-fn recognize_bgra_windows(bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
+fn recognize_bgra_windows(bgra: Vec<u8>, width: u32, height: u32) -> Result<String, String> {
     use windows::core::HSTRING;
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
@@ -720,8 +693,9 @@ fn recognize_bgra_windows(bgra: &[u8], width: u32, height: u32) -> Result<String
         ));
     }
 
-    let ibuf = CryptographicBuffer::CreateFromByteArray(bgra)
+    let ibuf = CryptographicBuffer::CreateFromByteArray(&bgra)
         .map_err(|e| format!("Не удалось подготовить буфер изображения для OCR: {e}"))?;
+    drop(bgra);
     let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &ibuf,
         BitmapPixelFormat::Bgra8,
@@ -730,6 +704,7 @@ fn recognize_bgra_windows(bgra: &[u8], width: u32, height: u32) -> Result<String
         BitmapAlphaMode::Ignore,
     )
     .map_err(|e| format!("Не удалось создать SoftwareBitmap для WinRT OCR: {e}"))?;
+    drop(ibuf);
 
     let extract_lines = |res: &OcrResult| -> String {
         if let Ok(lines) = res.Lines() {
@@ -822,7 +797,7 @@ fn recognize_bgra_windows(bgra: &[u8], width: u32, height: u32) -> Result<String
             if let Some(tag) = find_installed_tag(wanted) {
                 if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(tag.as_str())) {
                     if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
-                        if let Some( pair) = run_engine(&engine) {
+                        if let Some(pair) = run_engine(&engine) {
                             tried_prefixes.push(wanted.to_string());
                             candidates.push(pair);
                         }
@@ -903,12 +878,14 @@ fn pick_best_ocr_candidate(candidates: &[(String, String)]) -> String {
         }
         let mut score = meaningful_char_score(trimmed);
         let is_ru_engine = tag.to_ascii_lowercase().starts_with("ru");
-        let has_cyrillic = trimmed
+        let cyrillic = trimmed
             .chars()
-            .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
-        // When actual Cyrillic characters are recognized by the Russian engine, give a slight
-        // preference bonus over English-only homoglyph approximations of Cyrillic letters.
-        if is_ru_engine && has_cyrillic {
+            .filter(|c| ('\u{0400}'..='\u{04FF}').contains(c))
+            .count();
+        let latin = trimmed.chars().filter(char::is_ascii_alphabetic).count();
+        // Mixed-script false positives from the Russian recognizer should
+        // not outrank a complete English line just for containing Cyrillic.
+        if is_ru_engine && cyrillic > latin {
             score = score.saturating_add(6);
         }
 
@@ -921,17 +898,55 @@ fn pick_best_ocr_candidate(candidates: &[(String, String)]) -> String {
     best_text
 }
 
-#[cfg(target_os = "macos")]
-fn recognize_bgra_macos(bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
-    use std::fs;
-    use std::process::Command;
-
-    let png_bytes = encode_bgra_to_png(bgra, width, height)?;
-    let tmp_path =
-        std::env::temp_dir().join(format!("tinybar-ocr-crop-{}.png", uuid::Uuid::new_v4()));
-    fs::write(&tmp_path, &png_bytes)
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn recognize_bgra_unix(bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
+    let dir = private_ocr_dir()?;
+    let tmp_path = dir.path().join("crop.png");
+    fs::write(&tmp_path, encode_bgra_to_png(bgra, width, height)?)
         .map_err(|e| format!("Не удалось записать временный PNG для OCR: {e}"))?;
 
+    #[cfg(target_os = "macos")]
+    let vision_empty = match recognize_vision(&tmp_path) {
+        Ok(text) if !text.is_empty() => return Ok(text),
+        Ok(_) => true,
+        Err(_) => false,
+    };
+
+    let timeout = Duration::from_secs(30);
+    #[cfg(target_os = "linux")]
+    let tesseract = "tesseract";
+    #[cfg(target_os = "macos")]
+    let tesseract = ["/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file())
+        .unwrap_or("tesseract");
+    // A non-zero exit (e.g. unavailable language data) must trigger the same fallback
+    // as a runtime error, but retrying a missing or unresponsive binary is pointless.
+    let recognize = |languages: &str| {
+        let mut cmd = Command::new(tesseract);
+        run_helper(cmd.arg(&tmp_path).args(["stdout", "-l", languages]), timeout)
+    };
+    let result = match recognize("rus+eng") {
+        Err(err) if err.kind() == std::io::ErrorKind::Other => recognize("eng"),
+        result => result,
+    };
+    match result {
+        Ok(text) if text.is_empty() => Err("Текст в выделенной области не обнаружен.".into()),
+        Ok(text) => Ok(text),
+        #[cfg(target_os = "macos")]
+        Err(_) if vision_empty => Err("Текст в выделенной области не обнаружен.".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            Err("Распознавание заняло слишком много времени. Выделите меньшую область.".into())
+        }
+        #[cfg(target_os = "macos")]
+        Err(_) => Err("Apple Vision недоступен. Установите инструменты командной строки Xcode или Tesseract с языками rus и eng.".into()),
+        #[cfg(target_os = "linux")]
+        Err(_) => Err("Не удалось выполнить OCR. Установите tesseract-ocr, tesseract-ocr-rus и tesseract-ocr-eng или соответствующие пакеты вашего дистрибутива.".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn recognize_vision(image: &std::path::Path) -> std::io::Result<String> {
     let swift_script = r#"
 import Foundation
 import Vision
@@ -952,96 +967,12 @@ let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
 print(lines.joined(separator: "\n"))
 "#;
 
-    let swift_out = Command::new("/usr/bin/swift")
-        .arg("-e")
-        .arg(swift_script)
-        .arg(&tmp_path)
-        .output();
-
-    if let Ok(out) = swift_out {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let _ = fs::remove_file(&tmp_path);
-            if text.is_empty() {
-                return Err("Текст в выделенной области не обнаружен.".to_string());
-            }
-            return Ok(text);
-        }
-    }
-
-    let tess_out = Command::new("tesseract")
-        .arg(&tmp_path)
-        .arg("stdout")
-        .args(["-l", "rus+eng"])
-        .output()
-        .or_else(|_| {
-            Command::new("tesseract")
-                .arg(&tmp_path)
-                .arg("stdout")
-                .args(["-l", "eng"])
-                .output()
-        });
-    let _ = fs::remove_file(&tmp_path);
-
-    match tess_out {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if text.is_empty() {
-                Err("Текст в выделенной области не обнаружен.".to_string())
-            } else {
-                Ok(text)
-            }
-        }
-        _ => Err(
-            "Не удалось выполнить OCR через Apple Vision или tesseract на macOS.".to_string(),
-        ),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn recognize_bgra_linux(bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
-    use std::fs;
-    use std::process::Command;
-
-    let png_bytes = encode_bgra_to_png(bgra, width, height)?;
-    let tmp_path =
-        std::env::temp_dir().join(format!("tinybar-ocr-crop-{}.png", uuid::Uuid::new_v4()));
-    fs::write(&tmp_path, &png_bytes)
-        .map_err(|e| format!("Не удалось записать временный PNG для OCR: {e}"))?;
-
-    let mut out = Command::new("tesseract")
-        .arg(&tmp_path)
-        .arg("stdout")
-        .args(["-l", "rus+eng"])
-        .output();
-
-    if out.as_ref().is_ok_and(|o| !o.status.success()) {
-        out = Command::new("tesseract")
-            .arg(&tmp_path)
-            .arg("stdout")
-            .args(["-l", "eng"])
-            .output();
-    }
-    let _ = fs::remove_file(&tmp_path);
-
-    match out {
-        Ok(res) if res.status.success() => {
-            let text = String::from_utf8_lossy(&res.stdout).trim().to_string();
-            if text.is_empty() {
-                Err("Текст в выделенной области не обнаружен.".to_string())
-            } else {
-                Ok(text)
-            }
-        }
-        Ok(res) => Err(format!(
-            "Ошибка tesseract OCR: {}",
-            String::from_utf8_lossy(&res.stderr).trim()
-        )),
-        Err(_) => Err(
-            "Для офлайн-OCR на Linux установите пакеты «tesseract-ocr», «tesseract-ocr-rus» и «tesseract-ocr-eng»."
-                .to_string(),
-        ),
-    }
+    let script_path = image.with_extension("swift");
+    fs::write(&script_path, swift_script)?;
+    run_helper(
+        Command::new("/usr/bin/swift").arg(script_path).arg(image),
+        Duration::from_secs(30),
+    )
 }
 
 #[cfg(test)]
@@ -1163,6 +1094,12 @@ mod tests {
             ("ru-RU".to_string(), "Привет, мир!".to_string()),
         ];
         assert_eq!(pick_best_ocr_candidate(&candidates), "Привет, мир!");
+
+        let mixed = vec![
+            ("ru".to_string(), "Неио world 2027".to_string()),
+            ("en-US".to_string(), "Hello world 2027".to_string()),
+        ];
+        assert_eq!(pick_best_ocr_candidate(&mixed), "Hello world 2027");
 
         let empty_first = vec![
             ("ru-RU".to_string(), "   ".to_string()),

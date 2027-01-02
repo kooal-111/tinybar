@@ -1,6 +1,6 @@
 use directories::ProjectDirs;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use tracing::warn;
@@ -38,6 +38,14 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuickPastePolicy {
+    Allow,
+    Ask,
+    Never,
+}
+
 /// Persistent application settings shared with the frontend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,7 +61,10 @@ pub struct AppSettings {
     pub loopback_device: Option<String>,
     pub cpu_threads: usize,
     pub idle_unload_minutes: u32,
+    pub ui_language: String,
+    pub low_memory_webview: bool,
     pub restore_clipboard: bool,
+    pub quick_paste_policy: QuickPastePolicy,
     pub autostart: bool,
     #[serde(default = "default_true")]
     pub sound_cues: bool,
@@ -85,7 +96,10 @@ impl Default for AppSettings {
             loopback_device: None,
             cpu_threads: default_threads,
             idle_unload_minutes: 5,
+            ui_language: "system".into(),
+            low_memory_webview: false,
             restore_clipboard: true,
+            quick_paste_policy: QuickPastePolicy::Allow,
             autostart: false,
             sound_cues: true,
             default_src_lang: "ru".to_string(),
@@ -121,18 +135,24 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// Opens storage under the OS user data directory (`dev.tinybar.TinyBar`),
-    /// falling back to `./tinybar_data` if unavailable.
+    /// Never read settings from an arbitrary launch directory.
     pub fn new_default() -> Result<Self, String> {
         let dir = ProjectDirs::from("dev", "tinybar", "TinyBar")
             .map(|p| p.data_local_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("tinybar_data"));
+            .ok_or_else(|| "Не удалось определить каталог данных пользователя.".to_string())?;
         Self::new_at(dir)
     }
 
     /// Opens storage in a caller-specified directory (used by unit tests).
     pub fn new_at(dir: PathBuf) -> Result<Self, String> {
-        fs::create_dir_all(&dir)
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)
             .map_err(|e| format!("Не удалось создать папку данных {}: {e}", dir.display()))?;
 
         let settings_path = dir.join(SETTINGS_FILE);
@@ -170,9 +190,26 @@ impl Storage {
         entries: &mut Vec<HistoryEntry>,
         entry: HistoryEntry,
     ) -> Result<(), String> {
+        self.update_history(entries, |next| {
+            Self::prepend_history_entry(next, entry);
+        })
+    }
+
+    pub fn prepend_history_entry(entries: &mut Vec<HistoryEntry>, entry: HistoryEntry) {
         entries.insert(0, entry);
         enforce_history_cap(entries, MAX_HISTORY_ENTRIES);
-        self.save_history(entries)
+    }
+
+    pub fn update_history(
+        &self,
+        entries: &mut Vec<HistoryEntry>,
+        change: impl FnOnce(&mut Vec<HistoryEntry>),
+    ) -> Result<(), String> {
+        let mut next = entries.clone();
+        change(&mut next);
+        self.save_history(&next)?;
+        *entries = next;
+        Ok(())
     }
 
     /// Case-insensitive substring filter across text, kind, and language codes (Unicode-aware).
@@ -217,7 +254,8 @@ fn enforce_history_cap(entries: &mut Vec<HistoryEntry>, max_entries: usize) {
 
     let mut excess = entries.len() - max_entries;
     let mut idx = entries.len();
-    while excess > 0 && idx > 0 {
+    // Keep the new result accessible even if every previous entry was pinned.
+    while excess > 0 && idx > 1 {
         idx -= 1;
         if !entries[idx].pinned {
             entries.remove(idx);
@@ -252,31 +290,16 @@ fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()
     let payload = serde_json::to_vec_pretty(value)
         .map_err(|e| format!("Ошибка сериализации JSON для {}: {e}", path.display()))?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("data.json");
-    let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
-
-    {
-        let mut file = File::create(&tmp_path)
-            .map_err(|e| format!("Не удалось создать временный файл {}: {e}", tmp_path.display()))?;
-        if let Err(err) = file.write_all(&payload).and_then(|()| file.sync_all()) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "Ошибка записи временного файла {}: {err}",
-                tmp_path.display()
-            ));
-        }
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Не удалось атомарно сохранить файл {}: {err}",
-            path.display()
-        ));
-    }
+    // Same filesystem for atomic replacement. Never truncate a pre-existing
+    // sibling file, and keep the JSON private on Unix (0600).
+    let parent = path.parent().ok_or("Не указан каталог для сохранения")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("Не удалось создать временный файл в {}: {e}", parent.display()))?;
+    tmp.write_all(&payload)
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|e| format!("Ошибка записи файла {}: {e}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| format!("Не удалось атомарно сохранить файл {}: {e}", path.display()))?;
 
     Ok(())
 }
@@ -305,22 +328,74 @@ mod tests {
     }
 
     #[test]
+    fn settings_replacement_preserves_unrelated_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_at(dir.path().join("profile")).unwrap();
+        let sibling = storage.data_dir().join("settings.json.tmp");
+        fs::write(&sibling, b"existing").unwrap();
+        storage.save_settings(&AppSettings::default()).unwrap();
+        storage.save_settings(&AppSettings::default()).unwrap();
+        assert_eq!(fs::read(sibling).unwrap(), b"existing");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [storage.data_dir(), storage.settings_path.as_path()] {
+                assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_history_write_preserves_in_memory_entries() {
+        let dir = temp_storage_dir("failed-history");
+        let storage = Storage::new_at(dir.clone()).expect("storage");
+        fs::create_dir(&storage.history_path).expect("block file replacement");
+        let mut entries = vec![make_entry("1", "original", "result", false)];
+        assert!(storage.update_history(&mut entries, Storage::clear_unpinned).is_err());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "1");
+        fs::remove_dir(&storage.history_path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn quick_paste_policy_preserves_legacy_behavior() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.quick_paste_policy, QuickPastePolicy::Allow);
+        for mode in ["allow", "ask", "never"] {
+            let settings: AppSettings = serde_json::from_value(
+                serde_json::json!({ "quick_paste_policy": mode }),
+            ).unwrap();
+            assert_eq!(serde_json::to_value(settings).unwrap()["quick_paste_policy"], mode);
+        }
+    }
+
+    #[test]
     fn settings_round_trip() {
         let dir = temp_storage_dir("settings");
         let storage = Storage::new_at(dir.clone()).expect("init storage");
 
-        let mut settings = AppSettings::default();
-        settings.theme = "dark".to_string();
-        settings.cpu_threads = 6;
-        settings.pause_ms = 3500;
-        settings.auto_period_on_pause = true;
-        settings.hotkeys.translate_selection = "Ctrl+Alt+T".to_string();
+        let settings = AppSettings {
+            theme: "dark".to_string(),
+            cpu_threads: 6,
+            ui_language: "es".into(),
+            low_memory_webview: true,
+            pause_ms: 3500,
+            auto_period_on_pause: true,
+            hotkeys: HotkeyConfig {
+                translate_selection: "Ctrl+Alt+T".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         storage.save_settings(&settings).expect("save settings");
         let loaded = storage.load_settings();
 
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.cpu_threads, 6);
+        assert_eq!(loaded.ui_language, "es");
+        assert!(loaded.low_memory_webview);
         assert_eq!(loaded.pause_ms, 3500);
         assert!(loaded.auto_period_on_pause);
         assert_eq!(loaded.hotkeys.translate_selection, "Ctrl+Alt+T");
@@ -386,6 +461,17 @@ mod tests {
         Storage::delete_entry(&mut entries, "b");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, "a");
+    }
+
+    #[test]
+    fn newest_result_survives_a_fully_pinned_history() {
+        let mut entries = vec![make_entry("p", "a", "b", true); MAX_HISTORY_ENTRIES];
+        for id in ["first", "latest"] {
+            Storage::prepend_history_entry(&mut entries, make_entry(id, "a", "b", false));
+        }
+        assert_eq!(entries.len(), MAX_HISTORY_ENTRIES + 1);
+        assert_eq!(entries[0].id, "latest");
+        assert!(entries[1..].iter().all(|e| e.pinned));
     }
 
     #[test]

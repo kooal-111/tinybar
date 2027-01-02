@@ -1,3 +1,5 @@
+import { localizedError } from './diagnostics';
+import { locale } from './i18n';
 import type {
   AppSettings,
   AppUpdateInfo,
@@ -41,8 +43,10 @@ export interface TauriEventMap {
   'download:progress': DownloadProgressEvent;
   'ram:status': RamStatus;
   'settings:changed': AppSettings;
+  'hotkeys:changed': HotkeyStatus[];
   'media:progress': MediaProgressEvent;
   'ocr:snapshot': OcrSnapshotEvent;
+  'ocr:cleared': null;
   'subtitles:state': SubtitlesStateEvent;
   'subtitles:update': SubtitlesUpdateEvent;
   'updater:progress': UpdateProgressEvent;
@@ -60,10 +64,10 @@ export function isTauri(): boolean {
  */
 export function extractErrorMessage(err: unknown, fallback: string): string {
   if (typeof err === 'string' && err.trim()) {
-    return err.trim();
+    return localizedError(err.trim(), fallback);
   }
   if (err instanceof Error && err.message.trim()) {
-    return err.message.trim();
+    return localizedError(err.message.trim(), fallback);
   }
   return fallback;
 }
@@ -111,7 +115,7 @@ function emitMock<K extends keyof TauriEventMap>(event: K, payload: TauriEventMa
 }
 
 let mockSettings: AppSettings = {
-  theme: 'dark',
+  theme: new URLSearchParams(location.search).get('theme') === 'light' ? 'light' : 'dark',
   dictation_lang: 'auto',
   dictation_mode: 'toggle',
   pause_ms: 2000,
@@ -130,7 +134,10 @@ let mockSettings: AppSettings = {
   loopback_device: null,
   cpu_threads: 8,
   idle_unload_minutes: 5,
+  ui_language: new URLSearchParams(location.search).get('lang') || 'system',
+  low_memory_webview: false,
   restore_clipboard: true,
+  quick_paste_policy: 'allow',
   autostart: true,
   sound_cues: true,
   default_src_lang: 'auto',
@@ -302,8 +309,8 @@ let mockHistory: HistoryEntry[] = [
     created_at: new Date(Date.now() - 95 * 60_000).toISOString(),
     src_lang: 'ru',
     tgt_lang: 'ru',
-    source_text: 'Проверь, что при сворачивании в трей WebView2 не ест больше 35 мегабайт оперативки.',
-    result_text: 'Проверь, что при сворачивании в трей WebView2 не ест больше 35 мегабайт оперативки.',
+    source_text: 'Проверь расход памяти после сворачивания в трей.',
+    result_text: 'Проверь расход памяти после сворачивания в трей.',
     pinned: false,
   },
 ];
@@ -366,18 +373,17 @@ function buildMockHotkeyStatuses(settings: AppSettings): HotkeyStatus[] {
     ['live_subtitles', settings.hotkeys.live_subtitles],
     ['open_studio', settings.hotkeys.open_studio],
   ];
-  const seen = new Map<string, number>();
-  for (const [, s] of entries) {
-    const key = s.trim().toLowerCase();
-    seen.set(key, (seen.get(key) ?? 0) + 1);
-  }
-  return entries.map(([action, shortcut]) => {
-    const dup = (seen.get(shortcut.trim().toLowerCase()) ?? 0) > 1;
+  const seen = new Set<string>();
+  return entries.map(([action, shortcut]): HotkeyStatus => {
+    const key = shortcut.trim().toLowerCase();
+    const dup = seen.has(key);
+    seen.add(key);
     return {
       action,
       shortcut,
-      registered: !dup && shortcut.trim().length > 0,
-      conflict_reason: dup ? 'Сочетание уже занято другой командой TinyBar' : null,
+      registered: !dup && key.length > 0,
+      conflict: !key ? { kind: 'empty' } : dup ? { kind: 'duplicate' } : null,
+      conflict_reason: null,
     };
   });
 }
@@ -446,8 +452,8 @@ function getMockTranslationText(req: TranslateRequest, effectiveSrc: string): st
     text.includes('обновление 2.0') || text.includes('t.me/channel') || text.includes('код доступа');
   const isHtmlExampleEn =
     text.includes('update 2.0') || text.includes('official channel') || text.includes('access code');
-  const isReadmeEn = text.includes('keep models unloaded while idle');
-  const isReadmeRu = text.includes('Держите модели выгруженными во время простоя');
+  const isReadmeEn = text.includes('Unload unused models to save memory');
+  const isReadmeRu = text.includes('Выгружайте неиспользуемые модели');
 
   let out: string;
   if (isHtmlExampleRu && (tgt === 'en' || tgt === 'en-gb')) {
@@ -458,9 +464,9 @@ function getMockTranslationText(req: TranslateRequest, effectiveSrc: string): st
       'Мы выпустили <b>обновление 2.0</b> 🚀 — подробности в <a href="https://t.me/channel">официальном канале</a>, а <spoiler>код доступа</spoiler> внутри.';
   } else if (isReadmeEn && tgt === 'ru') {
     out =
-      'Держите модели выгруженными во время простоя, чтобы удерживать расход памяти ниже 40 МБ в системном трее.';
+      'Выгружайте неиспользуемые модели для экономии памяти.';
   } else if (isReadmeRu && (tgt === 'en' || tgt === 'en-gb')) {
-    out = 'Keep models unloaded while idle to stay under 40 MB of RAM in the system tray.';
+    out = 'Unload unused models to save memory.';
   } else if (src === 'ru' && (tgt === 'en' || tgt === 'en-gb')) {
     if (text.includes('авторизации')) {
       out =
@@ -499,19 +505,68 @@ export async function listenEvent<K extends keyof TauriEventMap>(
   event: K,
   handler: (payload: TauriEventMap[K]) => void
 ): Promise<UnlistenFn> {
+  const deliver = (value: TauriEventMap[K]) => {
+    if (value && 'error' in value && value.error) {
+      handler({ ...value, error: localizedError(value.error) });
+    } else if (value && 'message' in value && event === 'dictation:error') {
+      handler({ ...value, message: localizedError(value.message) });
+    } else {
+      handler(value);
+    }
+  };
   if (isTauri()) {
     const { listen } = await import('@tauri-apps/api/event');
-    return listen<TauriEventMap[K]>(event, (ev) => handler(ev.payload));
+    if (event === 'audio:level') {
+      const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+      return listen<TauriEventMap[K]>(event, (ev) => deliver(ev.payload), {
+        target: getCurrentWebviewWindow().label,
+      });
+    }
+    const options = event === 'ocr:snapshot' || event === 'ocr:cleared' ? { target: 'ocr' } : undefined;
+    return listen<TauriEventMap[K]>(event, (ev) => deliver(ev.payload), options);
   }
   let set = mockListeners.get(event);
   if (!set) {
     set = new Set();
     mockListeners.set(event, set);
   }
-  const wrapped: MockListener = (payload) => handler(payload as TauriEventMap[K]);
+  const wrapped: MockListener = (payload) => deliver(payload as TauriEventMap[K]);
   set.add(wrapped);
   return () => {
     set?.delete(wrapped);
+  };
+}
+
+// Register independently: a rejected or slow IPC subscription must not strand the others.
+export function bindEvents(...subscriptions: Promise<UnlistenFn>[]): UnlistenFn {
+  let disposed = false;
+  const cleanups: UnlistenFn[] = [];
+  for (const subscription of subscriptions) {
+    void subscription.then((unlisten) => {
+      if (disposed) unlisten();
+      else cleanups.push(unlisten);
+    }).catch((error) => console.error('Ошибка подписки Tauri', error));
+  }
+  return () => {
+    disposed = true;
+    for (const unlisten of cleanups) unlisten();
+  };
+}
+
+// Only acknowledge the live React mount after all native subscriptions exist.
+export function bindOverlayEvents(...subscriptions: Promise<UnlistenFn>[]): UnlistenFn {
+  const unbind = bindEvents(...subscriptions);
+  let disposed = false;
+  if (isTauri()) {
+    void Promise.all(subscriptions).then(async () => {
+      const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+      const { emit } = await import('@tauri-apps/api/event');
+      if (!disposed) await emit(`overlay-ready-${getCurrentWebviewWindow().label}`);
+    }).catch((error) => console.error('Ошибка инициализации окна', error));
+  }
+  return () => {
+    disposed = true;
+    unbind();
   };
 }
 
@@ -1340,7 +1395,14 @@ export async function stopLiveSubtitles(): Promise<void> {
 }
 
 export async function checkAppUpdate(): Promise<AppUpdateInfo> {
-  if (isTauri()) return invokeTauri<AppUpdateInfo>('check_app_update');
+  if (isTauri()) {
+    const info = await invokeTauri<AppUpdateInfo>('check_app_update');
+    const version = info.available ? info.latest_version : info.current_version;
+    const label = info.available
+      ? {ru:'Доступно обновление', en:'Update available', de:'Update verfügbar', es:'Actualización disponible', zh:'可用更新'}
+      : {ru:'Установленная версия', en:'Installed version', de:'Installierte Version', es:'Versión instalada', zh:'已安装版本'};
+    return { ...info, status_message: label[locale()] + ' · TinyBar v' + version };
+  }
   emitMock('updater:progress', {
     downloaded_bytes: 0,
     total_bytes: 0,
@@ -1355,7 +1417,7 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
     notes:
       'Контекстный словарь tinyasr, Drag & Drop расшифровка аудио/видео (Symphonia Opus), 82 языка tinytranslate с автопереводом, OCR области экрана и живые субтитры звука ПК.',
     pub_date: new Date().toISOString(),
-    status_message: 'Установлена актуальная версия TinyBar v0.2.0',
+    status_message: 'TinyBar v0.2.0',
   };
 }
 

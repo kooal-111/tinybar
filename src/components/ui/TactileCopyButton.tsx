@@ -1,3 +1,4 @@
+import { t } from '../../lib/i18n';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckIcon, CopyIcon } from './Icons';
 
@@ -20,8 +21,8 @@ export interface TactileCopyButtonProps {
  */
 export default function TactileCopyButton({
   onCopy,
-  label = 'Копировать',
-  copiedLabel = 'Скопировано',
+  label = t('Копировать'),
+  copiedLabel = t('Скопировано'),
   ariaLabel,
   title,
   variant = 'default',

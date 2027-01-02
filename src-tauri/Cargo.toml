@@ -1,10 +1,13 @@
 [package]
 name = "tinybar"
 version = "0.2.0"
-description = "TinyBar — lightweight offline Windows 11 voice prompt dictation, screen OCR, live subtitles & 82-language translation utility powered by tinyasr and tinytranslate"
+description = "TinyBar — offline desktop voice dictation, screen OCR, live subtitles and translation powered by tinyasr and tinytranslate"
 authors = ["TinyBar"]
 edition = "2021"
 rust-version = "1.85"
+
+[features]
+ci-smoke = ["tauri/custom-protocol"]
 
 [lib]
 name = "tinybar_lib"
@@ -14,6 +17,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tempfile = "3"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
@@ -48,12 +52,23 @@ tracing-subscriber = "0.3"
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3", features = ["wayland-data-control"] }
+zbus = "5"
+
+[dev-dependencies]
+zbus = "5"
+
 [target.'cfg(windows)'.dependencies]
+# Match the COM projection returned by tauri-runtime-wry's WebView2 controller.
+webview2-com = "0.39"
+windows-core = "0.62"
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
   "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
   "Win32_System_ProcessStatus",
   "Win32_System_Threading",
   "Win32_System_DataExchange",

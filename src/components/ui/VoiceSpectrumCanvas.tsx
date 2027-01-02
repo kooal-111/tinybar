@@ -1,4 +1,3 @@
-import type { RefObject } from 'react';
 import { useEffect, useRef } from 'react';
 
 export type SpectrumVariant = 'capsule' | 'studio' | 'subtitles' | 'meter';
@@ -12,10 +11,7 @@ export interface VoiceSpectrumCanvasProps {
   bands?: readonly number[] | null;
   /** Layout preset controlling bar count, symmetry, and geometry. */
   variant?: SpectrumVariant;
-  /** Color theme: 'voice' (coral-rose -> warm amber-cyan aura) or 'cyan' (cool ice-cyan). */
-  palette?: 'voice' | 'cyan';
-  /** Optional DOM container whose `--voice-energy` CSS custom property is updated at 60 FPS without React re-renders. */
-  auraTargetRef?: RefObject<HTMLElement | null>;
+  palette?: 'voice' | 'neutral';
   className?: string;
 }
 
@@ -79,7 +75,6 @@ export default function VoiceSpectrumCanvas({
   bands,
   variant = 'capsule',
   palette = 'voice',
-  auraTargetRef,
   className,
 }: VoiceSpectrumCanvasProps) {
   const spec = VARIANT_SPECS[variant];
@@ -87,17 +82,7 @@ export default function VoiceSpectrumCanvas({
   const latestRef = useRef({ active, level, bands, palette });
   latestRef.current = { active, level, bands, palette };
 
-  const barsRef = useRef<Float32Array>(new Float32Array(spec.barCount));
-  const peaksRef = useRef<Float32Array>(new Float32Array(spec.barCount));
-  const energyRef = useRef<number>(0);
   const wakeLoopRef = useRef<(() => void) | null>(null);
-
-  useEffect(() => {
-    if (barsRef.current.length !== spec.barCount) {
-      barsRef.current = new Float32Array(spec.barCount);
-      peaksRef.current = new Float32Array(spec.barCount);
-    }
-  }, [spec.barCount]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -105,6 +90,8 @@ export default function VoiceSpectrumCanvas({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const bars = new Float32Array(spec.barCount);
+    const peaks = new Float32Array(spec.barCount);
     let rafId: number | null = null;
     let running = false;
     let lastTs = performance.now();
@@ -116,6 +103,11 @@ export default function VoiceSpectrumCanvas({
         : null;
 
     const drawFrame = (now: number) => {
+      // Native level events arrive at ~30 Hz. Avoid repainting at 120/144 Hz.
+      if (running && now - lastTs < 1000 / 30 - 1) {
+        rafId = window.requestAnimationFrame(drawFrame);
+        return;
+      }
       const dt = Math.min(0.064, Math.max(0.004, (now - lastTs) / 1000));
       lastTs = now;
       const reducedMotion = Boolean(mediaQuery?.matches);
@@ -137,11 +129,8 @@ export default function VoiceSpectrumCanvas({
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, spec.width, spec.height);
 
-      const bars = barsRef.current;
-      const peaks = peaksRef.current;
       const n = spec.barCount;
       let maxVal = 0;
-      let sumVal = 0;
 
       // Time-step-invariant spring attack / release coefficients
       const attackAlpha = reducedMotion ? 0.85 : 1 - Math.pow(0.0012, dt);
@@ -170,20 +159,6 @@ export default function VoiceSpectrumCanvas({
         }
 
         if (bars[i] > maxVal) maxVal = bars[i];
-        sumVal += bars[i];
-      }
-
-      // Smooth overall voice energy for ambient perimeter aura (0..1)
-      const avgEnergy = isAct ? Math.min(1, (sumVal / Math.max(1, n)) * 1.65) : 0;
-      const eAlpha = avgEnergy >= energyRef.current ? 0.34 : 0.12;
-      energyRef.current += (avgEnergy - energyRef.current) * eAlpha;
-      if (energyRef.current < 0.003) energyRef.current = 0;
-
-      if (auraTargetRef?.current) {
-        auraTargetRef.current.style.setProperty(
-          '--voice-energy',
-          energyRef.current.toFixed(3)
-        );
       }
 
       const isLight =
@@ -203,31 +178,11 @@ export default function VoiceSpectrumCanvas({
         const y = midY - h * 0.5;
         const r = Math.min(spec.barWidth * 0.5, h * 0.5);
 
-        if (pal === 'cyan') {
-          const alpha = isAct ? 0.34 + val * 0.66 : 0.22;
-          ctx.fillStyle = isLight
-            ? `rgba(0, 98, 184, ${alpha.toFixed(3)})`
-            : `rgba(76, 201, 255, ${alpha.toFixed(3)})`;
-        } else {
-          if (!isAct && val < 0.02) {
-            ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.20)' : 'rgba(255, 255, 255, 0.22)';
-          } else {
-            // Smooth dynamic gradient from coral-rose core to electric ice-cyan tips on strong formants
-            const grad = ctx.createLinearGradient(0, y, 0, y + h);
-            const alpha = Math.min(1, 0.42 + val * 0.58);
-            if (isLight) {
-              grad.addColorStop(0, `rgba(214, 48, 49, ${alpha.toFixed(3)})`);
-              grad.addColorStop(0.5, `rgba(225, 65, 58, ${Math.min(1, alpha + 0.1).toFixed(3)})`);
-              grad.addColorStop(1, `rgba(0, 98, 184, ${(alpha * 0.88).toFixed(3)})`);
-            } else {
-              grad.addColorStop(0, `rgba(255, 132, 124, ${alpha.toFixed(3)})`);
-              grad.addColorStop(0.52, `rgba(255, 98, 108, ${Math.min(1, alpha + 0.12).toFixed(3)})`);
-              grad.addColorStop(1, `rgba(92, 209, 255, ${(alpha * 0.9).toFixed(3)})`);
-            }
-            ctx.fillStyle = grad;
-          }
-        }
-
+        // A single flat fill avoids allocating a gradient for every bar on every frame.
+        ctx.fillStyle = pal === 'neutral' || !isAct
+          ? (isLight ? '#48484a' : '#dedee3')
+          : (isLight ? '#cd3734' : '#ff7777');
+        ctx.globalAlpha = isAct ? Math.min(1, 0.44 + val * 0.66) : 0.22;
         ctx.beginPath();
         ctx.roundRect(x, y, spec.barWidth, h, r);
         ctx.fill();
@@ -248,16 +203,14 @@ export default function VoiceSpectrumCanvas({
       const shouldContinue =
         typeof document !== 'undefined' &&
         !document.hidden &&
-        (isAct || maxVal > 0.004 || energyRef.current > 0.004);
+        (isAct || maxVal > 0.004);
 
       if (shouldContinue) {
+        running = true;
         rafId = window.requestAnimationFrame(drawFrame);
       } else {
         running = false;
         rafId = null;
-        if (auraTargetRef?.current) {
-          auraTargetRef.current.style.setProperty('--voice-energy', '0');
-        }
       }
     };
 
@@ -265,7 +218,7 @@ export default function VoiceSpectrumCanvas({
       if (running) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       running = true;
-      lastTs = performance.now();
+      lastTs = performance.now() - 1000 / 30;
       rafId = window.requestAnimationFrame(drawFrame);
     };
 
@@ -280,7 +233,7 @@ export default function VoiceSpectrumCanvas({
           rafId = null;
         }
         running = false;
-      } else if (latestRef.current.active) {
+      } else {
         ensureRunning();
       }
     };
@@ -292,11 +245,8 @@ export default function VoiceSpectrumCanvas({
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
       }
-      if (auraTargetRef?.current) {
-        auraTargetRef.current.style.setProperty('--voice-energy', '0');
-      }
     };
-  }, [spec.width, spec.height, spec.barCount, spec.barWidth, spec.gap, variant, auraTargetRef]);
+  }, [spec.width, spec.height, spec.barCount, spec.barWidth, spec.gap, variant]);
 
   // Wake rAF loop whenever `active`, `level`, or `bands` updates
   useEffect(() => {

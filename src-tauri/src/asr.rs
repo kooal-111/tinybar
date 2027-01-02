@@ -219,7 +219,7 @@ fn condense_short(text: &str) -> String {
         }
 
         let cleaned = tokens[i]
-            .trim_start_matches(|c: char| matches!(c, ',' | ';'))
+            .trim_start_matches([',', ';'])
             .to_string();
         if !cleaned.is_empty() {
             out_words.push(cleaned);
@@ -405,43 +405,25 @@ fn apply_events(
     changed
 }
 
-/// Backward-compatible wrapper calling [`run_live_asr_worker_with_context`] without custom phrases.
-pub fn run_live_asr_worker(
-    models: Arc<Models>,
-    lid: Option<Arc<tinyasr::lid::Model>>,
-    lang_request: String,
-    pause_ms: u32,
-    auto_period_on_pause: bool,
-    audio_rx: Receiver<Vec<f32>>,
-    stop_flag: Arc<AtomicBool>,
-    on_update: impl Fn(TranscriptUpdate) + Send + 'static,
-) -> Result<LiveAsrResult, String> {
-    run_live_asr_worker_with_context(
-        models,
-        lid,
-        lang_request,
-        pause_ms,
-        auto_period_on_pause,
-        Vec::new(),
-        audio_rx,
-        stop_flag,
-        on_update,
-    )
+/// Recognition options for one live dictation.
+pub struct LiveAsrConfig {
+    pub cancelled: Arc<AtomicBool>,
+    pub pause_ms: u32,
+    pub auto_period_on_pause: bool,
+    pub context_phrases: Vec<String>,
 }
 
-/// Runs a blocking live ASR recognition loop with optional context-biasing phrases (`Session::set_context_phrases`).
-#[allow(clippy::too_many_arguments)]
+/// Runs a blocking live ASR recognition loop with optional context-biasing phrases.
 pub fn run_live_asr_worker_with_context(
     models: Arc<Models>,
     lid: Option<Arc<tinyasr::lid::Model>>,
     lang_request: String,
-    pause_ms: u32,
-    auto_period_on_pause: bool,
-    context_phrases: Vec<String>,
+    config: LiveAsrConfig,
     audio_rx: Receiver<Vec<f32>>,
     stop_flag: Arc<AtomicBool>,
     on_update: impl Fn(TranscriptUpdate) + Send + 'static,
 ) -> Result<LiveAsrResult, String> {
+    let LiveAsrConfig { pause_ms, auto_period_on_pause, context_phrases, cancelled } = config;
     let start = Instant::now();
     let candidates: Vec<&str> = models.langs();
     if candidates.is_empty() {
@@ -528,18 +510,17 @@ pub fn run_live_asr_worker_with_context(
                     let hit_ceiling = lid_buf.len() >= AUTO_LID_MAX_BUFFER_SAMPLES;
                     let should_check = lid_buf.len() >= next_lid_check || hit_ceiling;
                     if should_check {
-                        let voiced_opt = lid.as_deref().and_then(|m| m.speech(&lid_buf));
-                        let ready_speech = voiced_opt
-                            .as_ref()
-                            .is_some_and(|v| v.len() >= AUTO_LID_MIN_SPEECH_SAMPLES);
+                        let ready_speech = lid.as_deref()
+                            .and_then(|m| m.speech_ranges(&lid_buf))
+                            .is_some_and(|ranges| {
+                                ranges.iter().map(|(start, end)| end - start).sum::<usize>()
+                                    >= AUTO_LID_MIN_SPEECH_SAMPLES
+                            });
                         if ready_speech || hit_ceiling || lid.is_none() {
-                            let detect_slice: &[f32] = voiced_opt
-                                .as_deref()
-                                .filter(|v| !v.is_empty())
-                                .unwrap_or(&lid_buf);
+                            // TinyLID applies VAD internally. Preserve the original timing.
                             let chosen = resolve_auto_language(
                                 lid.as_deref(),
-                                detect_slice,
+                                &lid_buf,
                                 &candidates,
                                 default_fallback,
                             );
@@ -571,6 +552,12 @@ pub fn run_live_asr_worker_with_context(
                 break;
             }
         }
+    }
+
+    // Cancel discards the recording. Only a normal stop needs language detection,
+    // decoding the backlog and flushing the final hypotheses.
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Диктовка отменена".into());
     }
 
     // Drain any chunks queued just before stop_flag fired.

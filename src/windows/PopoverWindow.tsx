@@ -1,3 +1,4 @@
+import { t } from '../lib/i18n';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { renderSafeHtmlTokens } from '../components/TranslatorView';
 import {
@@ -12,6 +13,7 @@ import {
   copyText,
   hidePopover,
   isTauri,
+  bindOverlayEvents,
   listenEvent,
   openTextInStudio,
   replaceSelection,
@@ -20,9 +22,9 @@ import {
 import { formatLangShort, formatSecondsRu } from '../types';
 
 const MOCK_SOURCE =
-  'keep models unloaded while idle to stay under 40 MB of RAM in the system tray.';
+  'Unload unused models to save memory.';
 const MOCK_TRANSLATED =
-  'Держите модели выгруженными во время простоя, чтобы удерживать расход памяти ниже 40 МБ в системном трее.';
+  'Выгружайте неиспользуемые модели для экономии памяти.';
 
 export default function PopoverWindow() {
   const inTauri = isTauri();
@@ -47,11 +49,12 @@ export default function PopoverWindow() {
 
   useEffect(() => {
     let active = true;
-    const unlisteners: Array<() => void> = [];
 
-    const bind = async () => {
-      const u1 = await listenEvent('popover:init', (ev) => {
+    const unbind = bindOverlayEvents(
+      listenEvent('popover:init', (ev) => {
         if (!active) return;
+        setFeedback(null);
+        setSwapRotated(false);
         if (ev.request_id) {
           activeReqRef.current = ev.request_id;
         }
@@ -63,28 +66,18 @@ export default function PopoverWindow() {
         setElapsedMs(ev.elapsed_ms);
         setLoading(Boolean(ev.loading));
         setErrorMsg(ev.error ?? null);
-      });
-
-      const u2 = await listenEvent('translate:chunk', (ev) => {
+      }),
+      listenEvent('translate:chunk', (ev) => {
         if (!active || ev.request_id !== activeReqRef.current) return;
         setTranslatedText(ev.text);
         setElapsedMs(ev.elapsed_ms);
         if (ev.done) setLoading(false);
-      });
-
-      const list = [u1, u2];
-      if (!active) {
-        for (const fn of list) fn();
-      } else {
-        unlisteners.push(...list);
-      }
-    };
-
-    void bind();
+      }),
+    );
 
     return () => {
       active = false;
-      for (const fn of unlisteners) fn();
+      unbind();
       if (fbTimerRef.current !== null) window.clearTimeout(fbTimerRef.current);
     };
   }, []);
@@ -112,6 +105,8 @@ export default function PopoverWindow() {
     if (!nextInput.trim()) return;
     const reqId = `pop-${Date.now()}`;
     activeReqRef.current = reqId;
+    setTranslatedText('');
+    setErrorMsg(null);
     setLoading(true);
     try {
       const out = await translateText({
@@ -133,7 +128,7 @@ export default function PopoverWindow() {
     } catch {
       if (activeReqRef.current === reqId) {
         setLoading(false);
-        flash('Ошибка перевода');
+        setErrorMsg(t('Ошибка перевода'));
       }
     }
   };
@@ -142,10 +137,10 @@ export default function PopoverWindow() {
     if (!translatedText) return false;
     try {
       await copyText(translatedText);
-      flash('Скопировано');
+      flash(t('Скопировано'));
       return true;
     } catch {
-      flash('Ошибка копирования');
+      flash(t('Ошибка копирования'));
       return false;
     }
   };
@@ -156,7 +151,7 @@ export default function PopoverWindow() {
       await replaceSelection(translatedText);
       await hidePopover();
     } catch {
-      flash('Ошибка замены');
+      flash(t('Ошибка замены'));
     }
   };
 
@@ -165,17 +160,17 @@ export default function PopoverWindow() {
       await openTextInStudio(sourceText || translatedText, srcLang, tgtLang);
       await hidePopover();
     } catch {
-      flash('Не удалось открыть студию');
+      flash(t('Не удалось открыть студию'));
     }
   };
 
   return (
     <div className="popover-shell">
-      <section className="popover-card" role="dialog" aria-label="Перевод выделенного текста">
+      <section className="popover-card" role="dialog" aria-label={t('Перевод выделенного текста')}>
         <header className="popover-header" data-tauri-drag-region>
           <div className="popover-pair" data-tauri-drag-region>
             <span className="app-icon sm" aria-hidden="true">
-              <TranslateIcon size={11} />
+              <TranslateIcon size={16} />
             </span>
             <span className="mono" data-tauri-drag-region>
               {formatLangShort(srcLang)} → {formatLangShort(tgtLang)}
@@ -183,9 +178,9 @@ export default function PopoverWindow() {
             <button
               type="button"
               className={`swap-btn sm${swapRotated ? ' rotated' : ''}`}
-              title="Поменять языки местами"
-              aria-label="Поменять языки в поповере"
-              disabled={Boolean(errorMsg) && !sourceText}
+              title={t('Поменять языки местами')}
+              aria-label={t('Поменять языки в поповере')}
+              disabled={loading || !sourceText}
               onClick={() => void handleSwap()}
             >
               <SwapIcon size={13} />
@@ -194,13 +189,13 @@ export default function PopoverWindow() {
 
           <div className="popover-header-right">
             <span className="meta-count tabular" data-tauri-drag-region>
-              {feedback || (loading ? 'Перевожу…' : formatSecondsRu(elapsedMs))}
+              {feedback || (loading ? t('Перевожу…') : formatSecondsRu(elapsedMs))}
             </span>
             <button
               type="button"
               className="popover-close"
-              title="Закрыть (Esc)"
-              aria-label="Закрыть поповер"
+              title={t('Закрыть (Esc)')}
+              aria-label={t('Закрыть поповер')}
               onClick={() => void hidePopover()}
             >
               <CloseIcon size={12.5} />
@@ -226,7 +221,7 @@ export default function PopoverWindow() {
             </>
           ) : (
             <span style={{ color: 'var(--text-muted)' }}>
-              {loading ? 'Перевожу выделенный текст…' : 'Нет текста для перевода'}
+              {loading ? t('Перевожу выделенный текст…') : t('Нет текста для перевода')}
             </span>
           )}
         </div>
@@ -235,18 +230,18 @@ export default function PopoverWindow() {
           <TactileCopyButton
             variant="primary"
             size="sm"
-            label="Копировать"
-            disabled={!translatedText || Boolean(errorMsg)}
+            label={t('Копировать')}
+            disabled={loading || !translatedText || Boolean(errorMsg)}
             onCopy={handleCopy}
           />
           <button
             type="button"
             className="btn btn-sm"
-            disabled={!translatedText || Boolean(errorMsg)}
+            disabled={loading || !translatedText || Boolean(errorMsg)}
             onClick={() => void handleReplace()}
           >
             <PasteArrowIcon size={13} />
-            <span>Заменить</span>
+            <span>{t('Заменить')}</span>
           </button>
           <button
             type="button"
@@ -254,9 +249,9 @@ export default function PopoverWindow() {
             onClick={() => void handleToStudio()}
           >
             <SparklesIcon size={13} />
-            <span>В студию</span>
+            <span>{t('В студию')}</span>
           </button>
-          <span className="popover-esc-hint kbd">Esc</span>
+          <span className="popover-esc-hint">Esc</span>
         </footer>
       </section>
     </div>

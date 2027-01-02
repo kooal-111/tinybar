@@ -29,6 +29,7 @@ const ROLLING_MAX_SENTENCES: usize = 3;
 const ROLLING_MAX_CHARS: usize = 260;
 const AUTO_LID_SPEECH_SAMPLES: usize = 19_200; // ~1.2 s
 const AUTO_LID_CEILING_SAMPLES: usize = 64_000; // 4.0 s
+const AUTO_LID_CHECK_STEP_SAMPLES: usize = 5_600; // 350 ms between VAD scans
 
 /// Status payload emitted on `subtitles:state`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +71,6 @@ pub struct ActiveSubtitlesSession {
     pub tgt_lang: String,
     pub device_name: String,
     pub transcript: Arc<Mutex<SubtitlesTranscriptSnapshot>>,
-    pub _job_guard: Option<OwnedJobGuard>,
 }
 
 impl ActiveSubtitlesSession {
@@ -99,8 +99,11 @@ impl ActiveSubtitlesSession {
         let level_writer = Arc::clone(&latest_level_bits);
         let paused_for_level = Arc::clone(&paused_flag);
 
-        let (capture, resolved_device) =
-            AudioCapture::start_loopback_with_metrics(requested_device, chunk_tx, move |m| {
+        let (capture, resolved_device) = AudioCapture::start_loopback_with_metrics(
+            requested_device,
+            chunk_tx,
+            Arc::clone(&paused_flag),
+            move |m| {
                 let is_paused = paused_for_level.load(Ordering::Relaxed);
                 let effective = if is_paused {
                     VoiceFrameMetrics::default()
@@ -109,10 +112,13 @@ impl ActiveSubtitlesSession {
                 };
                 level_writer.store(effective.level.to_bits(), Ordering::Relaxed);
                 on_metrics(effective);
-            })?;
+            },
+        )?;
 
         let worker = spawn_subtitles_worker(
             chunk_rx,
+            capture.stop_sender(),
+            job_guard,
             Arc::clone(&stop_flag),
             Arc::clone(&paused_flag),
             latest_level_bits,
@@ -137,7 +143,6 @@ impl ActiveSubtitlesSession {
             tgt_lang,
             device_name: resolved_device,
             transcript,
-            _job_guard: job_guard,
         })
     }
 
@@ -174,14 +179,13 @@ impl ActiveSubtitlesSession {
     }
 
     fn shutdown(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
         if let Some(cap) = self.capture.take() {
             cap.stop();
         }
+        self.stop_flag.store(true, Ordering::Release);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        self._job_guard = None;
     }
 }
 
@@ -195,6 +199,8 @@ impl Drop for ActiveSubtitlesSession {
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_subtitles_worker(
     chunk_rx: Receiver<Vec<f32>>,
+    capture_stop: Option<mpsc::Sender<()>>,
+    job_guard: Option<OwnedJobGuard>,
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     latest_level_bits: Arc<AtomicU32>,
@@ -212,6 +218,7 @@ pub fn spawn_subtitles_worker(
     thread::Builder::new()
         .name("tinybar-subtitles-worker".to_string())
         .spawn(move || {
+            let _job_guard = job_guard;
             if let Err(err) = run_subtitles_loop(
                 chunk_rx,
                 &stop_flag,
@@ -227,6 +234,10 @@ pub fn spawn_subtitles_worker(
                 &transcript_store,
                 &on_update,
             ) {
+                stop_flag.store(true, Ordering::Release);
+                if let Some(tx) = capture_stop {
+                    let _ = tx.send(());
+                }
                 on_error(err);
             }
         })
@@ -356,6 +367,7 @@ fn run_subtitles_loop(
     let mut translated_sentences: Vec<String> = Vec::new();
     let mut partial_words: Vec<Word> = Vec::new();
     let mut lid_buf: Vec<f32> = Vec::new();
+    let mut next_lid_check = AUTO_LID_SPEECH_SAMPLES;
     let mut audio_recently_active = false;
     let mut silence_ticks_injected: usize = 0;
 
@@ -368,17 +380,6 @@ fn run_subtitles_loop(
         let rolling_tr =
             build_rolling_display(translated_sents, ROLLING_MAX_SENTENCES, ROLLING_MAX_CHARS);
         let partial_str = join_words(partial);
-
-        if let Ok(mut snap) = transcript_store.lock() {
-            snap.full_source = committed_sents.join(" ");
-            snap.full_translated = translated_sents
-                .iter()
-                .filter(|s| !s.is_empty())
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" ");
-            snap.detected_lang = (!lang.is_empty()).then(|| lang.to_string());
-        }
 
         on_update(SubtitlesUpdatePayload {
             committed_source: rolling_src,
@@ -409,13 +410,15 @@ fn run_subtitles_loop(
                     let full = join_words(&ws);
                     let rebuilt = split_sentences_for_cache(&full);
                     // Reuse existing translations where sentence text still matches 1:1.
+                    let cache: std::collections::HashMap<_, _> = committed_sentences
+                        .iter()
+                        .zip(&translated_sentences)
+                        .collect();
                     let mut new_tr = Vec::with_capacity(rebuilt.len());
                     for s in &rebuilt {
-                        if let Some(idx) = committed_sentences.iter().position(|old| old == s) {
-                            if let Some(existing_tr) = translated_sentences.get(idx) {
-                                new_tr.push(existing_tr.clone());
-                                continue;
-                            }
+                        if let Some(&existing_tr) = cache.get(s) {
+                            new_tr.push(existing_tr.clone());
+                            continue;
                         }
                         new_tr.push(translate_sentence(s, lang));
                     }
@@ -447,11 +450,14 @@ fn run_subtitles_loop(
     let silence_frame = vec![0.0_f32; SYNTHETIC_SILENCE_SAMPLES];
 
     loop {
-        if stop_flag.load(Ordering::Acquire) {
-            break;
-        }
-
-        match chunk_rx.recv_timeout(Duration::from_millis(POLL_TIMEOUT_MS)) {
+        // Capture is stopped first. Drain already accepted audio before finish().
+        let stopping = stop_flag.load(Ordering::Acquire);
+        let timeout = if stopping {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(POLL_TIMEOUT_MS)
+        };
+        match chunk_rx.recv_timeout(timeout) {
             Ok(chunk) => {
                 if paused_flag.load(Ordering::Acquire) || chunk.is_empty() {
                     continue;
@@ -467,19 +473,19 @@ fn run_subtitles_loop(
                 } else {
                     lid_buf.extend_from_slice(&chunk);
                     let hit_ceiling = lid_buf.len() >= AUTO_LID_CEILING_SAMPLES;
-                    if lid_buf.len() >= AUTO_LID_SPEECH_SAMPLES || hit_ceiling {
-                        let voiced_opt = lid.as_deref().and_then(|m| m.speech(&lid_buf));
-                        let enough_speech = voiced_opt
-                            .as_ref()
-                            .is_some_and(|v| v.len() >= AUTO_LID_SPEECH_SAMPLES);
+                    if lid_buf.len() >= next_lid_check || hit_ceiling {
+                        next_lid_check = lid_buf.len().saturating_add(AUTO_LID_CHECK_STEP_SAMPLES);
+                        let enough_speech = lid.as_deref()
+                            .and_then(|m| m.speech_ranges(&lid_buf))
+                            .is_some_and(|ranges| {
+                                ranges.iter().map(|(start, end)| end - start).sum::<usize>()
+                                    >= AUTO_LID_SPEECH_SAMPLES
+                            });
                         if enough_speech || hit_ceiling || lid.is_none() {
-                            let sample_slice: &[f32] = voiced_opt
-                                .as_deref()
-                                .filter(|v| !v.is_empty())
-                                .unwrap_or(&lid_buf);
+                            // TinyLID applies VAD internally. Preserve the original timing.
                             let chosen = resolve_auto_language(
                                 lid.as_deref(),
-                                sample_slice,
+                                &lid_buf,
                                 &candidates,
                                 default_fallback,
                             );
@@ -493,6 +499,7 @@ fn run_subtitles_loop(
                     }
                 }
             }
+            Err(RecvTimeoutError::Timeout) if stopping => break,
             Err(RecvTimeoutError::Timeout) => {
                 if paused_flag.load(Ordering::Acquire) {
                     continue;
@@ -558,6 +565,15 @@ fn run_subtitles_loop(
                 0.0,
             );
         }
+    }
+
+    // Only stop() consumes this snapshot. Avoid rebuilding the whole transcript
+    // for every partial update during long sessions.
+    if let Ok(mut snap) = transcript_store.lock() {
+        snap.full_source = committed_sentences.join(" ");
+        translated_sentences.retain(|s| !s.is_empty());
+        snap.full_translated = translated_sentences.join(" ");
+        snap.detected_lang = (!detected_lang.is_empty()).then_some(detected_lang);
     }
 
     Ok(())
